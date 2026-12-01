@@ -148,6 +148,22 @@ pub enum Action {
     },
     MongoWrite(turbodbn_core::mongo::Mutation),
     RedisWrite(super::redis_value::Mutation),
+    RedisDatabaseStats,
+    RedisPrefixPrepare {
+        prefix: Vec<u8>,
+    },
+    RedisPrefixDelete {
+        token: String,
+        confirmed: bool,
+    },
+    RedisCreate {
+        key: String,
+        kind: String,
+        member: String,
+        value: String,
+        ttl: Option<u64>,
+        confirmed: bool,
+    },
     RedisScan {
         cursor: Option<String>,
         pattern: String,
@@ -223,6 +239,7 @@ pub struct TableCardDetails {
     #[serde(default)]
     pub has_foreign_keys: bool,
 }
+pub type RedisDbStat = (String, Option<u64>, Option<u64>, Option<u64>);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Reply {
     TableCardDetails(Vec<TableCardDetails>),
@@ -236,6 +253,15 @@ pub enum Reply {
         inserted: bool,
     },
     RedisValue(super::redis_value::ValuePage),
+    RedisDatabaseStats(Vec<RedisDbStat>),
+    RedisKeys {
+        items: Vec<super::ObjectItem>,
+        cursor: Option<String>,
+    },
+    RedisPrefixPlan {
+        token: String,
+        count: usize,
+    },
     ScriptDiagnostics(super::notebook_query::ScriptDiagnostics),
     NotePrepared(super::notebook_query::Plan),
     NoteResult(super::notebook_query::ResultPage),
@@ -749,6 +775,10 @@ pub async fn run(
         }
 
         Action::MongoWrite(_)
+        | Action::RedisPrefixPrepare { .. }
+        | Action::RedisPrefixDelete { .. }
+        | Action::RedisCreate { .. }
+        | Action::RedisDatabaseStats
         | Action::RedisScan { .. }
         | Action::RedisValue { .. }
         | Action::RedisWrite(_) => Err("此操作仅适用于 Redis".into()),
@@ -1044,7 +1074,7 @@ macro_rules! text_access {
                             values.push(v);
                         }
                         if bytes > MAX_BYTES || result.values.len() >= 2000 {
-                            return Err("结果超过预览上限，请缩小查询范围（单页 768 KiB）".into());
+                            return Err("database.result_limit".into());
                         }
                         result.values.push(values);
                     }
@@ -1109,7 +1139,7 @@ impl Access for sqlx::SqliteConnection {
                     values.push(value);
                 }
                 if bytes > MAX_BYTES || result.values.len() >= 2000 {
-                    return Err("结果超过预览上限（768 KiB）".into());
+                    return Err("database.result_limit".into());
                 }
                 result.values.push(values);
             }

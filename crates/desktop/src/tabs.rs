@@ -22,6 +22,7 @@ pub struct CloseTabs {
 pub struct NewNote(pub String);
 #[derive(Clone)]
 pub enum LayoutAction {
+    Detach(String),
     Activate(String),
     Select(String),
     Restore(String),
@@ -207,6 +208,12 @@ pub fn title(
 }
 pub(crate) fn close_menu(mut menu: PopupMenu, name: String, cx: &App) -> PopupMenu {
     if !is_fixed(&name) {
+        let detached_name = name.clone();
+        menu = menu.item(
+            PopupMenuItem::new(t(cx, "tabs.detach"))
+                .icon(IconName::ExternalLink)
+                .on_click(move |_, _, cx| layout(LayoutAction::Detach(detached_name.clone()), cx)),
+        );
         let group = cx
             .try_global::<TabRouter>()
             .and_then(|r| r.3.iter().find(|g| g.contains(&name)));

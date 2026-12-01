@@ -2,6 +2,15 @@ use super::*;
 use turbodbn_services::database::redis_value::Mutation;
 
 impl TableView {
+    pub(super) fn redis_can_edit_row(&self, row: usize) -> bool {
+        !self.busy
+            && !self.redis_truncated
+            && ["string", "hash", "list", "set", "zset"].contains(&self.redis_kind.as_str())
+            && self.rows.values.get(row).is_some_and(|r| {
+                r.iter()
+                    .all(|v| v.as_ref().is_some_and(|v| !v.starts_with("hex:")))
+            })
+    }
     pub(super) fn redis_ttl_label(&self, cx: &App) -> SharedString {
         if self.redis_ttl == -1 {
             return t(cx, "redis.ttl_persistent");
@@ -37,28 +46,24 @@ impl TableView {
                     .icon(IconName::Plus)
                     .tooltip(t(cx, "redis.create_key"))
                     .disabled(self.busy)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.redis_edit(true, false, window, cx)),
-                    ),
+                    .on_click(cx.listener(|this, _, window, cx| this.redis_new_key(window, cx))),
             )
             .child(
                 Button::new("redis-add")
                     .ghost()
                     .icon(IconName::Plus)
-                    .tooltip(t(cx, "redis.add_member"))
+                    .label(t(cx, "redis.add_member"))
                     .disabled(
                         self.busy
                             || !["hash", "set", "zset", "list"].contains(&self.redis_kind.as_str()),
                     )
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.redis_edit(false, true, window, cx)),
-                    ),
+                    .on_click(cx.listener(|this, _, window, cx| this.redis_edit(true, window, cx))),
             )
             .child(
                 Button::new("redis-edit")
                     .ghost()
                     .icon(IconName::Settings2)
-                    .tooltip(t(cx, "redis.edit_value"))
+                    .label(t(cx, "redis.edit_value"))
                     .disabled(
                         self.busy
                             || self.redis_truncated
@@ -66,9 +71,7 @@ impl TableView {
                             || (self.redis_kind != "string" && self.selected.is_none()),
                     )
                     .on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.redis_edit(false, false, window, cx)
-                        }),
+                        cx.listener(|this, _, window, cx| this.redis_edit(false, window, cx)),
                     ),
             )
             .child(
@@ -96,43 +99,64 @@ impl TableView {
                     })),
             )
     }
-    fn redis_edit(
-        &mut self,
-        new_key: bool,
-        append: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn redis_new_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let source = self.source.clone();
+        let target = self.target.clone();
+        let kind = self.redis_kind.clone();
+        cx.defer_in(window, move |_, window, cx| {
+            let _ = source.update(cx, |database, cx| {
+                database.create_redis_key(
+                    target.connection,
+                    target.generation,
+                    target.database,
+                    if ["string", "hash", "list", "set", "zset"].contains(&kind.as_str()) {
+                        &kind
+                    } else {
+                        "string"
+                    },
+                    window,
+                    cx,
+                )
+            });
+        });
+    }
+    pub(super) fn redis_edit(&mut self, append: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if append && !["hash", "list", "set", "zset"].contains(&self.redis_kind.as_str()) {
+            return;
+        }
+        if !append && !self.redis_can_edit_row(self.selected.map(|s| s.0).unwrap_or(0)) {
+            crate::feedback::error(t(cx, "redis.binary_readonly"), cx);
+            return;
+        }
         let row = self
             .rows
             .values
             .get(self.selected.map(|s| s.0).unwrap_or(0));
-        let member = if new_key || append || self.redis_kind == "string" {
+        let member = if append || self.redis_kind == "string" {
             String::new()
         } else {
             row.and_then(|r| r.first())
                 .and_then(Clone::clone)
                 .unwrap_or_default()
         };
-        let old = if new_key || append {
+        let old = if append {
             None
         } else {
             row.and_then(|r| r.last()).and_then(Clone::clone)
         };
-        if old.as_ref().is_some_and(|v| v.starts_with("hex:"))
-            || member.starts_with("hex:")
-            || (!new_key && !append && self.redis_truncated)
-        {
-            crate::feedback::error(t(cx, "redis.binary_readonly"), cx);
-            return;
-        }
         let key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(member.clone())
                 .placeholder(t(
                     cx,
-                    if new_key {
-                        "redis.key_name"
+                    if self.redis_kind == "hash" {
+                        "redis.create.hash_field"
                     } else {
                         "redis.member_name"
                     },
@@ -140,20 +164,12 @@ impl TableView {
         });
         let value_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .multi_line(true)
+                .multi_line(self.redis_kind != "zset")
                 .default_value(old.clone().unwrap_or_default())
         });
         let owner = cx.entity().downgrade();
-        let kind = if new_key {
-            "none".into()
-        } else {
-            self.redis_kind.clone()
-        };
-        let key = if new_key {
-            vec![]
-        } else {
-            decode_key(&self.target.object.parent).unwrap_or_default()
-        };
+        let kind = self.redis_kind.clone();
+        let key = decode_key(&self.target.object.parent).unwrap_or_default();
         window.open_dialog(cx, move |dialog, _, cx| {
             let owner = owner.clone();
             let key_input = key_input.clone();
@@ -167,18 +183,38 @@ impl TableView {
                 .on_ok(|_, _, _| false)
                 .title(t(
                     cx,
-                    if new_key {
-                        "redis.create_key"
+                    if append {
+                        "redis.add_member"
                     } else {
                         "redis.edit_value"
                     },
                 ))
                 .w(px(560.))
-                .when(
-                    new_key || (append && ["hash", "zset"].contains(&kind.as_str())),
-                    |el| el.child(Input::new(&key_input).cleanable(true)),
-                )
-                .child(crate::feedback::editable_multiline(&value_input, false, cx).h(px(160.)))
+                .when(append && ["hash", "zset"].contains(&kind.as_str()), |el| {
+                    el.child(Input::new(&key_input).cleanable(true))
+                })
+                .when(!append && kind != "string", |dialog| {
+                    dialog.child(div().text_sm().child(crate::locale::tr(
+                        cx,
+                        "redis.edit.member",
+                        &[("member", &member)],
+                    )))
+                })
+                .child(t(
+                    cx,
+                    if kind == "zset" {
+                        "redis.create.score"
+                    } else {
+                        "redis.create.value"
+                    },
+                ))
+                .child(if kind == "zset" {
+                    Input::new(&value_input).cleanable(true).into_any_element()
+                } else {
+                    crate::feedback::editable_multiline(&value_input, false, cx)
+                        .h(px(160.))
+                        .into_any_element()
+                })
                 .footer(move |_, _, _, cx| {
                     let owner = owner.clone();
                     let key_input = key_input.clone();
@@ -197,11 +233,7 @@ impl TableView {
                                     .on_click(move |_, window, cx| {
                                         let entered = key_input.read(cx).value().to_string();
                                         let change = Mutation {
-                                            key: if new_key {
-                                                entered.clone().into_bytes()
-                                            } else {
-                                                key.clone()
-                                            },
+                                            key: key.clone(),
                                             kind: kind.clone(),
                                             member: if append { entered } else { member.clone() },
                                             expected: old.clone(),

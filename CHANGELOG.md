@@ -4,6 +4,18 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+- Unify Redis logical-database navigation in both sidebar layouts, hide confirmed empty databases by default, and isolate each database's keys, filter and SCAN cursor. Sort colon-separated folders before leaf keys, retain full-key tooltips, and load more on scroll with bounded caches.
+- Share typed Redis Key creation with optional TTL shortcuts across the tree and value pages. Route hash/zset double-click, F2 and context editing to field/member-aware operations; preserve TTL, reject stale writes and avoid accidental string creation. Directory deletion freezes a bounded SCAN list and requires confirmation before batched UNLINK; no automatic retry or rollback.
+- Add resizable Markdown editor/preview panes with independent preview overflow scrolling, Excel selection-to-Markdown tables, image-file paste and Windows screenshot clipboard support including DIB/PNG paths. Keep images in relative, bounded note assets with view/copy and save-as/archive attachment copying.
+- Add Excel-compatible grid selection copying with column headers for whole-page selection, and a full-width draggable SQL editor/result separator.
+- Verified on Windows with isolated Redis 5.0, native-window interactions and workspace tests. Redis cluster behavior, real MySQL export authentication and external database servers are not fully validated; routine/dynamic SQL attachment execution still requires native whole-file import.
+
+- Modern MySQL export-client discovery avoids legacy tools and exposes allowlisted authentication-plugin diagnostics; real-server export remains unverified.
+
+- Preserve bounded-result failure categories and improve native-client authentication/charset diagnostics without exposing remote errors. Add offline SQL support inspection and direct oversized statements to native whole-file import.
+- Share the top-level connection/object/program filter between split and merged sidebars. Object filtering stays inside connected cached database scopes; keep database-name filters as separate on-demand tree controls.
+- Add separate windows for idle Notes, relational table data and ER/card tabs. Reuse original panel entities and sessions; closing returns the tab to the main window. Operations/dialogs block transfers. Direct tab drag-out, unsupported editor types and detached-window position restoration are not implemented.
+
 ## [0.1.12] - 2026-11-27
 
 - Add database-wide ER cards with visible-range metadata loading, a compact masonry layout, shared single-table styling, 15-row internal field scrolling and persisted manual widths. Preserve primary-key separators and complete hover details; relation lines and foreign-key-only filtering remain unavailable.

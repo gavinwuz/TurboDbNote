@@ -223,7 +223,24 @@ impl TableDelegate for GridDelegate {
                 .size_full()
                 .h_flex()
                 .px_2()
+                .id("copy-grid-all")
                 .child("#")
+                .on_click({
+                    let owner = self.owner.clone();
+                    move |_, window, cx| {
+                        if let Some(owner) = &owner {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.copy_selection = CopySelection {
+                                    all: true,
+                                    ..Default::default()
+                                };
+                                this.focus.focus(window);
+                                this.sync_grid(cx);
+                            });
+                        }
+                        cx.stop_propagation();
+                    }
+                })
                 .into_any_element();
         }
         let col = index - 1;
@@ -237,6 +254,7 @@ impl TableDelegate for GridDelegate {
         let tip_target = self.target.clone();
         let copy = name.clone();
         let owner = self.owner.clone();
+        let select_owner = owner.clone();
         let query_locked = self.busy || !self.pending.is_empty() || !self.query_controls;
         let resize_owner = owner.clone();
         let resize_field = name.clone();
@@ -249,6 +267,15 @@ impl TableDelegate for GridDelegate {
             .filter(|(column, _)| column == &name)
             .map(|(_, desc)| *desc);
         let selected = self.highlight && self.selection.is_some_and(|(_, c)| c == col);
+        let selected = selected
+            || self
+                .owner
+                .as_ref()
+                .and_then(|o| o.upgrade())
+                .is_some_and(|o| {
+                    let v = o.read(cx);
+                    v.copy_selection.all || v.copy_selection.columns.contains(&col)
+                });
         div()
             .id(("column-head", index))
             .h_flex()
@@ -275,6 +302,14 @@ impl TableDelegate for GridDelegate {
                     .text_ellipsis()
                     .whitespace_nowrap()
                     .child(name)
+                    .on_click(move |event, window, cx| {
+                        if let Some(owner) = &select_owner {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.select_copy_axis(col, true, event.modifiers(), window, cx)
+                            });
+                        }
+                        cx.stop_propagation();
+                    })
                     .tooltip(move |window, cx| {
                         let meta = tip_schema
                             .as_ref()
@@ -421,6 +456,7 @@ impl TableDelegate for GridDelegate {
     ) -> impl IntoElement {
         if index == 0 {
             return div()
+                .id(("copy-row-number", row))
                 .size_full()
                 .h_flex()
                 .px_2()
@@ -445,6 +481,17 @@ impl TableDelegate for GridDelegate {
                         ""
                     }
                 ))
+                .on_click({
+                    let owner = self.owner.clone();
+                    move |event, window, cx| {
+                        if let Some(owner) = &owner {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.select_copy_axis(row, false, event.modifiers(), window, cx)
+                            });
+                        }
+                        cx.stop_propagation();
+                    }
+                })
                 .into_any_element();
         }
         let col = index - 1;
@@ -481,7 +528,17 @@ impl TableDelegate for GridDelegate {
         let owner = self.owner.clone();
         let menu_owner = owner.clone();
         let mongo = self.mongo;
-        let active = self.selection == Some((row, col));
+        let selected_axis = self
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.upgrade())
+            .is_some_and(|owner| {
+                let view = owner.read(cx);
+                view.copy_selection.all
+                    || view.copy_selection.rows.contains(&row)
+                    || view.copy_selection.columns.contains(&col)
+            });
+        let active = self.selection == Some((row, col)) || selected_axis;
         let modified = self.pending.contains(&row)
             && owner
                 .as_ref()
@@ -583,13 +640,27 @@ impl TableDelegate for GridDelegate {
                     .as_ref()
                     .and_then(|owner| owner.upgrade())
                     .is_some_and(|owner| owner.read(cx).can_edit_row(row));
+                let redis_add = menu_owner
+                    .as_ref()
+                    .and_then(|owner| owner.upgrade())
+                    .is_some_and(|owner| {
+                        let view = owner.read(cx);
+                        view.target.kind == turbodbn_services::DatabaseKind::Redis
+                            && ["hash", "list", "set", "zset"].contains(&view.redis_kind.as_str())
+                    });
                 for (key, action) in [
                     ("grid.edit", "edit"),
+                    ("redis.add_member", "redis-add"),
+                    ("grid.copy.selection", "selection"),
+                    ("grid.copy.loaded", "loaded"),
                     ("grid.copy.cell", "cell"),
                     ("grid.copy.row", "txt"),
                     ("grid.delete.row", "delete"),
                     ("grid.inspect", "inspect"),
                 ] {
+                    if action == "redis-add" && !redis_add {
+                        continue;
+                    }
                     let owner = menu_owner.clone();
                     menu = menu.item(
                         PopupMenuItem::new(t(cx, key))
@@ -601,15 +672,30 @@ impl TableDelegate for GridDelegate {
                                 "delete" => IconName::Delete,
                                 "inspect" => IconName::Inspector,
                                 "edit" => IconName::Settings2,
+                                "redis-add" => IconName::Plus,
                                 _ => IconName::Copy,
                             })
                             .on_click(move |_, window, cx| {
                                 if let Some(owner) = &owner {
                                     let _ = owner.update(cx, |this, cx| {
+                                        if action == "selection" {
+                                            this.copy_selection_tsv(cx);
+                                            return;
+                                        }
+                                        if action == "loaded" {
+                                            this.copy_selection = CopySelection {
+                                                all: true,
+                                                ..Default::default()
+                                            };
+                                            this.copy_selection_tsv(cx);
+                                            this.sync_grid(cx);
+                                            return;
+                                        }
                                         this.select_cell(row, col, window, cx);
                                         match action {
                                             "delete" => this.delete_row(row, window, cx),
                                             "edit" => this.edit_cell(row, col, window, cx),
+                                            "redis-add" => this.redis_edit(true, window, cx),
                                             "inspect" => this.show_details(Some(row), false, cx),
                                             format => this.copy(row, col, format, cx),
                                         }

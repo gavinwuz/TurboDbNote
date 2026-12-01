@@ -6,6 +6,7 @@ pub(super) struct Diagnostic {
     code: Option<u32>,
     hint: Option<&'static str>,
     option: Option<&'static str>,
+    plugin: Option<&'static str>,
 }
 impl Diagnostic {
     pub(super) fn read(mut stream: impl Read) -> Self {
@@ -18,7 +19,7 @@ impl Diagnostic {
         let text = String::from_utf8_lossy(bytes).to_lowercase();
         let known = [
             1007, 1044, 1045, 1050, 1054, 1062, 1064, 1142, 1146, 1193, 1227, 1267, 1698, 2002,
-            2003, 2005, 2006, 2013, 2026, 2055,
+            2003, 2005, 2006, 2013, 2026, 2055, 2059, 2061,
         ];
         let code = text.lines().find_map(|line| {
             let number = line
@@ -57,7 +58,13 @@ impl Diagnostic {
         ]
         .into_iter()
         .find(|name| text.contains(name));
-        let hint = if text.contains("unknown option")
+        let hint = if text.contains("character set")
+            && (text.contains("unknown") || text.contains("can't") || text.contains("cannot"))
+        {
+            "客户端不支持所选字符集，请选择与来源服务器兼容的 mysql 客户端和字符集；不会自动修改表编码"
+        } else if text.contains("authentication plugin") || matches!(code, Some(2059 | 2061)) {
+            "客户端认证插件不兼容，请使用支持服务器认证方式的客户端；不会修改账号认证插件"
+        } else if text.contains("unknown option")
             || text.contains("unrecognized option")
             || text.contains("unknown variable")
         {
@@ -120,12 +127,20 @@ impl Diagnostic {
         } else {
             return Self {
                 code,
+                plugin: None,
                 hint: None,
                 option: None,
             };
         };
         Self {
             code,
+            plugin: [
+                "caching_sha2_password",
+                "sha256_password",
+                "mysql_native_password",
+            ]
+            .into_iter()
+            .find(|name| text.contains(name)),
             hint: Some(hint),
             option: if text.contains("unknown option") || text.contains("unrecognized option") {
                 option
@@ -140,6 +155,9 @@ impl Diagnostic {
                 Some(code) => format!("{hint}（错误码 {code}）"),
                 None => hint.into(),
             };
+            if let Some(plugin) = self.plugin {
+                text.push_str(&format!("；认证插件：{plugin}"));
+            }
             if let Some(option) = self.option {
                 text.push_str(&format!("；不支持选项：--{option}"));
             }
@@ -219,5 +237,26 @@ mod tests {
         let mut input = std::io::Cursor::new(bytes);
         let diagnostic = Diagnostic::read(&mut input);
         assert!(diagnostic.hint.is_none() && input.position() == input.get_ref().len() as u64);
+    }
+}
+
+#[cfg(test)]
+mod compatibility_feedback_tests {
+    #[test]
+    fn plugin_and_charset_failures_are_actionable_and_redacted() {
+        let secret = uuid::Uuid::new_v4().to_string();
+        for (message, expected) in [
+            (
+                format!("ERROR 2059: Authentication plugin unavailable {secret}"),
+                "认证插件",
+            ),
+            (format!("Can't initialize character set {secret}"), "字符集"),
+        ] {
+            let result = super::Diagnostic::parse(message.as_bytes())
+                .detail()
+                .unwrap();
+            assert!(result.contains(expected));
+            assert!(!result.contains(&secret));
+        }
     }
 }

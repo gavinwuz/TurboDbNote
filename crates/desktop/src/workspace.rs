@@ -1,3 +1,5 @@
+#[path = "detached_tab.rs"]
+mod detached_ui;
 #[path = "workspace_layout.rs"]
 mod layout_ui;
 use crate::chat::{AiLog, ChatView};
@@ -26,6 +28,7 @@ const REGIONS: [DockPlacement; 3] = [
 ];
 
 pub struct Workspace {
+    detached: std::collections::HashMap<String, AnyWindowHandle>,
     permission_panels: std::collections::HashMap<String, Entity<crate::database::Privileges>>,
     _permission_subscription: Subscription,
     pending_table_restore: Vec<layout_ui::SavedTab>,
@@ -714,6 +717,7 @@ impl Workspace {
             startup_updates.update(cx, |updates, cx| updates.check(true, window, cx))
         });
         Self {
+            detached: Default::default(),
             notes,
             note_panels: Default::default(),
             note_views: Default::default(),
@@ -814,12 +818,26 @@ impl Workspace {
     }
 
     pub fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        for handle in self.detached.values().copied().collect::<Vec<_>>() {
+            if handle
+                .update(cx, |_, window, cx| window.has_active_dialog(cx))
+                .unwrap_or(false)
+            {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                crate::feedback::error(t(cx, "tabs.detach_dialog"), cx);
+                return false;
+            }
+        }
         if self.install_launching {
             return false;
         }
         #[cfg(not(target_os = "windows"))]
         {
-            self.prepare_close(window, cx)
+            let ready = self.prepare_close(window, cx);
+            if ready {
+                self.close_detached_windows(cx);
+            }
+            ready
         }
         #[cfg(target_os = "windows")]
         {
@@ -1142,7 +1160,14 @@ impl Workspace {
             }
         }
     }
+    fn close_detached_windows(&mut self, cx: &mut Context<Self>) {
+        for (name, handle) in std::mem::take(&mut self.detached) {
+            self.mark_note_detached(&name, false, cx);
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
     fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_detached_windows(cx);
         if let Some(download) = self.pending_install.take() {
             self.install_launching = true;
             let id = uuid::Uuid::new_v4();
@@ -1300,7 +1325,11 @@ impl Workspace {
         });
     }
     fn close_names(&mut self, names: &[String], window: &mut Window, cx: &mut Context<Self>) {
-        let requested = names.to_vec();
+        let requested = names
+            .iter()
+            .filter(|name| !self.detached.contains_key(name.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
         let mut normalized = vec![];
         for name in &requested {
             let owner = self
@@ -1322,6 +1351,10 @@ impl Workspace {
                     })
                     .cloned()
                     .collect::<Vec<_>>();
+                if views.iter().any(|key| self.detached.contains_key(key)) {
+                    crate::feedback::error(t(cx, "tabs.return_before_close"), cx);
+                    continue;
+                }
                 if views.iter().any(|key| !requested.contains(key))
                     && self.close_note_view(name, window, cx)
                 {

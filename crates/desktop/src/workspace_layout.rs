@@ -87,8 +87,11 @@ impl Workspace {
         let mut items = vec![];
         self.center_views.clear();
         for (i, group) in self.center_groups.iter().enumerate() {
-            let mut panels: Vec<Arc<dyn PanelView>> =
-                group.iter().filter_map(|n| self.panel_for(n, cx)).collect();
+            let mut panels: Vec<Arc<dyn PanelView>> = group
+                .iter()
+                .filter(|n| !self.detached.contains_key(n.as_str()))
+                .filter_map(|n| self.panel_for(n, cx))
+                .collect();
             if panels.is_empty() {
                 panels.push(Arc::new(cx.new(|cx| crate::tabs::EmptyPane::new(i, cx))));
             }
@@ -132,14 +135,28 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         use crate::tabs::LayoutAction;
+        if !self.detached.is_empty()
+            && matches!(event, LayoutAction::Restore(_) | LayoutAction::ClosePane(_))
+        {
+            crate::feedback::error(t(cx, "tabs.return_before_layout"), cx);
+            return;
+        }
         self.reconcile_center();
         let old_count = self.center_groups.len();
         match event {
+            LayoutAction::Detach(name) => {
+                self.detach_tab(name, window, cx);
+                return;
+            }
             LayoutAction::Activate(name) => {
                 self.activate_center(&name, cx);
                 return;
             }
             LayoutAction::Select(name) => {
+                if let Some(handle) = self.detached.get(&name).copied() {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    return;
+                }
                 self.select_note(&name, window, cx);
                 return;
             }
@@ -454,6 +471,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(handle) = self.detached.get(name).copied() {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+
         self.activate_center(name, cx);
         let active = self.center_tabs.read(cx).active_panel(cx);
         if active
@@ -705,7 +727,7 @@ impl Workspace {
         self.rebuild_center(window, cx);
         true
     }
-    fn select_note(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_note(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let matches = |name: &String| {
             name == key
                 || self
@@ -838,6 +860,11 @@ impl Workspace {
                 position,
                 dirty,
             });
+        }
+        for note in &mut notes {
+            if self.detached.contains_key(&note.key) {
+                note.position = t(cx, "tabs.detached_position").to_string();
+            }
         }
         cx.global_mut::<crate::tabs::TabRouter>().2 = notes;
     }

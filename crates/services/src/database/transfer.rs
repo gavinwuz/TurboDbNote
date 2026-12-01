@@ -883,6 +883,22 @@ fn sqlite_import(
     c.check()
 }
 
+fn modern_mysql_tool(version: &str) -> bool {
+    let text = version.to_ascii_lowercase();
+    (text.contains("mysql") || text.contains("mysqldump"))
+        && (text.contains("ver 8.")
+            || text.contains("ver 9.")
+            || text.contains("distrib 8.")
+            || text.contains("distrib 9."))
+        && !text.contains("mariadb")
+}
+#[test]
+fn modern_tools_do_not_select_legacy_or_other_family_clients() {
+    assert!(modern_mysql_tool("mysql Ver 8.0.28 for Win64"));
+    assert!(modern_mysql_tool("mysqldump Ver 8.4.0 for Win64"));
+    assert!(!modern_mysql_tool("mysql Ver 14.14 Distrib 5.6.21"));
+    assert!(!modern_mysql_tool("mysql Ver 15.1 Distrib 10.11-MariaDB"));
+}
 fn tool(p: &Profile, name: &str) -> Result<PathBuf, String> {
     let mut dirs = Vec::new();
     if let Some(parent) = Path::new(&p.legacy_library).parent() {
@@ -901,16 +917,21 @@ fn tool(p: &Profile, name: &str) -> Result<PathBuf, String> {
             name.into()
         });
         if path.is_file() {
+            let output = command(&path)
+                .args(["--no-defaults", "--version"])
+                .output()
+                .map_err(io_error)?;
+            if !output.status.success() {
+                continue;
+            }
+            let version = String::from_utf8_lossy(&output.stdout);
             if crate::mysql::uses_legacy(p) {
-                let output = command(&path)
-                    .args(["--no-defaults", "--version"])
-                    .output()
-                    .map_err(io_error)?;
-                let version = String::from_utf8_lossy(&output.stdout);
                 let v51 = version.contains("Distrib 5.1");
                 if !(v51 || version.contains("Distrib 5.6")) || (v51 && !p.allow_old_auth) {
                     continue;
                 }
+            } else if p.kind == DatabaseKind::MySql && !modern_mysql_tool(&version) {
+                continue;
             }
             return Ok(path);
         }
@@ -1440,7 +1461,10 @@ fn query_inner(endpoint: &Endpoint, sql: &str, sample: bool) -> Result<String, S
         }
         if let Some(status) = child.try_wait().map_err(io_error)? {
             if !status.success() {
-                break Err("无法读取来源预览，请检查客户端、连接及权限".into());
+                break Err(format!(
+                    "来源客户端预检失败（退出码 {}）；请核对该任务使用的 mysql 客户端版本、字符集与连接策略。服务器侧栏连接成功不代表外部客户端已通过。",
+                    status.code().unwrap_or(-1)
+                ));
             }
             let bytes = match output {
                 Some(v) => v,
@@ -1460,7 +1484,19 @@ fn query_inner(endpoint: &Endpoint, sql: &str, sample: bool) -> Result<String, S
     };
     let _ = reader.join();
     let diagnostic = diagnostic.join().unwrap_or_default();
-    result.map_err(|error| diagnostic.detail().unwrap_or(error))
+    result.map_err(|error| {
+        let detail = diagnostic.detail().unwrap_or(error);
+        if endpoint.profile.kind == DatabaseKind::MySql {
+            let transport = if crate::mysql::uses_legacy(&endpoint.profile) {
+                "兼容客户端"
+            } else {
+                "现代客户端"
+            };
+            format!("{detail}；阶段：来源 mysql 只读预检；客户端选择：{transport}；未执行数据写入")
+        } else {
+            detail
+        }
+    })
 }
 /// Read catalog metadata without sampling table rows or requiring native dump tools.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

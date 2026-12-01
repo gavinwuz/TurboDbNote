@@ -1191,6 +1191,14 @@ fn number(expr: &Expr) -> Result<usize, String> {
 }
 fn execution_error(kind: DatabaseKind, read_only: bool, error: &str) -> String {
     // Only fixed adapter categories may reach the UI; never relay raw server text.
+    if error == "database.result_limit" {
+        return if read_only {
+            "database.result_limit"
+        } else {
+            "database.result_limit_after_write"
+        }
+        .into();
+    }
     let safe_mysql = [
         crate::mysql::SQL_SYNTAX_ERROR,
         crate::mysql::TABLE_MISSING,
@@ -3236,5 +3244,33 @@ mod index_where_tests {
         ] {
             assert!(!mysql_metadata(DatabaseKind::MySql, unsafe_sql));
         }
+    }
+}
+
+#[cfg(test)]
+mod result_limit_feedback_tests {
+    #[test]
+    fn preview_limits_remain_distinct_from_connection_and_write_failures() {
+        assert_eq!(
+            super::execution_error(crate::DatabaseKind::MySql, true, "database.result_limit"),
+            "database.result_limit"
+        );
+        assert_eq!(
+            super::execution_error(crate::DatabaseKind::Sqlite, true, "database.result_limit"),
+            "database.result_limit"
+        );
+        assert_eq!(
+            super::execution_error(
+                crate::DatabaseKind::PostgreSql,
+                false,
+                "database.result_limit"
+            ),
+            "database.result_limit_after_write"
+        );
+
+        assert_eq!(
+            super::execution_error(crate::DatabaseKind::MySql, true, "untrusted remote detail"),
+            "notes.query.read_failed"
+        );
     }
 }

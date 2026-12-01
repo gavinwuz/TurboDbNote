@@ -29,6 +29,8 @@ use uuid::Uuid;
 
 #[path = "cell_assist.rs"]
 mod assist;
+#[path = "markdown_split.rs"]
+mod markdown_split;
 #[path = "markdown_tools.rs"]
 pub(super) mod markdown_tools;
 #[path = "cell_sql_range.rs"]
@@ -78,9 +80,17 @@ pub struct CellView {
     batch_subscription: Option<Subscription>,
     cell: Cell,
     markdown_last: Option<markdown_tools::FormatMemo>,
+    md_ratio: f32,
+    md_width: f32,
+    md_preview_only: bool,
+    md_preview: Option<SharedString>,
+    md_preview_task: Option<Task<()>>,
     task_list: Option<Entity<crate::task_list::TaskList>>,
     editor: Entity<InputState>,
     editor_height_limit: f32,
+    sql_split_ratio: Option<f32>,
+    sql_split_width: f32,
+    sql_read_scroll: ScrollHandle,
     editor_content_height: f32,
     toolbar_scroll: ScrollHandle,
     toolbar_compact: bool,
@@ -155,6 +165,27 @@ impl Focusable for CellView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
+}
+#[derive(Clone)]
+struct SqlSplitDrag {
+    owner: WeakEntity<CellView>,
+    start: std::rc::Rc<std::cell::Cell<Pixels>>,
+    height: f32,
+    total: f32,
+    width: f32,
+}
+impl Render for SqlSplitDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().h(px(2.)).w(px(self.width)).bg(cx.theme().primary)
+    }
+}
+fn drop_sql_split(drag: &SqlSplitDrag, window: &mut Window, cx: &mut App) {
+    let height = (drag.height + f32::from(window.mouse_position().y - drag.start.get()))
+        .clamp(82., (drag.total - 140.).max(82.));
+    let _ = drag.owner.update(cx, |this, cx| {
+        this.sql_split_ratio = Some((height / drag.total).clamp(0.1, 0.85));
+        cx.notify();
+    });
 }
 impl CellView {
     pub(crate) fn note_scroll_handles(&self, cx: &App) -> Vec<ScrollHandle> {
@@ -303,6 +334,9 @@ impl CellView {
                                     results.update(cx, |results, cx| results.stale_result(cx));
                                 }
                                 this.revision += 1;
+                            }
+                            if editor_input {
+                                this.schedule_md_preview(cx);
                             }
                             cx.emit(CellEvent::Changed);
                             if blank_changed {
@@ -485,6 +519,9 @@ impl CellView {
             batch_preparing: None,
             batch_subscription: None,
             editor_height_limit: 280.,
+            sql_split_ratio: None,
+            sql_split_width: 0.,
+            sql_read_scroll: ScrollHandle::new(),
             editor_content_height: 0.,
             toolbar_scroll: ScrollHandle::new(),
             toolbar_compact: false,
@@ -497,6 +534,11 @@ impl CellView {
             query: QueryState::new(cell.id),
             cell,
             markdown_last: None,
+            md_ratio: 0.5,
+            md_width: 900.,
+            md_preview_only: false,
+            md_preview: None,
+            md_preview_task: None,
             task_list,
             editor,
             completion,
@@ -793,6 +835,7 @@ impl CellView {
             .border_1()
             .border_color(cx.theme().border)
             .track_focus(&self.focus)
+
             .relative()
             .child(self.toolbar_measure(cx))
             .child(
@@ -1002,6 +1045,20 @@ impl CellView {
                 cx.notify();
             }
         }
+    }
+    fn sql_editor_height(&self) -> f32 {
+        let total = if self.query_only {
+            self.editor_height_limit.max(280.)
+        } else {
+            self.editor_height_limit + 380.
+        };
+        self.sql_split_ratio
+            .map(|ratio| (total * ratio).clamp(82., (total - 140.).max(82.)))
+            .unwrap_or_else(|| {
+                (self.editor_content_height + 16.)
+                    .max(82.)
+                    .min((self.editor_height_limit - 140.).max(82.))
+            })
     }
     fn editor_max_lines(&self) -> usize {
         ((self.editor_height_limit - 16.) / 22.).ceil().max(3.) as usize
@@ -1234,6 +1291,8 @@ impl CellView {
     }
     pub(crate) fn release_display_caches(&mut self, cx: &mut Context<Self>) {
         self.reading = None;
+        self.md_preview = None;
+        self.md_preview_task = None;
         if let Some(results) = &self.results {
             results.update(cx, |view, cx| view.release_display_caches(cx));
         }
@@ -2966,6 +3025,17 @@ impl Render for CellView {
             .border_1()
             .border_color(if editing { marker } else { cx.theme().border })
             .track_focus(&self.focus)
+            .capture_action(
+                cx.listener(|this, _: &gpui_component::input::Paste, window, cx| {
+                    if this.editor.read(cx).focus_handle(cx).is_focused(window)
+                        && this.paste_image(window, cx)
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .capture_action(cx.listener(
                 |this, _: &crate::cell::markdown_tools::Bold, window, cx| {
                     if this.editing && this.editor.read(cx).focus_handle(cx).is_focused(window) {
@@ -3250,32 +3320,30 @@ impl Render for CellView {
             });
         }
         if editing {
-            let max_lines = if sql { self.editor_max_lines() } else { 12 };
-            let lines = editor_shape(self.editor.read(cx).text(), max_lines).0;
             if md {
-                body = body.child(self.markdown_toolbar(cx));
-            }
-            body = body.child(
-                div()
-                    .when(md, |el| el.key_context("NoteMarkdown"))
-                    .when(sql, |el| el.key_context("NoteSql"))
-                    .child(
+                body = body
+                    .child(self.markdown_toolbar(cx))
+                    .child(self.render_md_split(window, cx));
+            } else {
+                body = body.child(
+                    div().key_context("NoteSql").child(
                         Input::new(&self.editor)
                             .disabled(busy || self.batch_locked)
                             .appearance(false)
                             .bordered(false)
                             .focus_bordered(false)
                             .line_height(px(22.))
-                            .h(px(if sql {
+                            .h(px(if self.results.is_some() {
+                                self.sql_editor_height()
+                            } else {
                                 self.editor_content_height
-                                    .max(3. * 22.)
+                                    .max(66.)
                                     .min(self.editor_height_limit - 16.)
                                     + 16.
-                            } else {
-                                lines as f32 * 22. + 16.
                             })),
                     ),
-            );
+                );
+            }
             if sql {
                 let owner = cx.entity().downgrade();
                 let editor = self.editor.clone();
@@ -3334,23 +3402,109 @@ impl Render for CellView {
                     };
                     self.reading = Some((source.clone(), rendered));
                 }
-                TextView::markdown(
+                let markdown = TextView::markdown(
                     SharedString::from(format!(
                         "note-reading-{}-{}",
                         self.cell.id,
                         cx.theme().mode.is_dark()
                     )),
-                    self.reading.as_ref().unwrap().1.clone(),
+                    if matches!(self.cell.content, CellContent::Markdown { .. }) {
+                        turbodbn_services::note_images::render_markdown(
+                            &self.note_path,
+                            self.reading.as_ref().unwrap().1.as_ref(),
+                        )
+                        .into()
+                    } else {
+                        self.reading.as_ref().unwrap().1.clone()
+                    },
                     window,
                     cx,
                 )
                 .selectable(true)
+                .into_any_element();
+                let attachments =
+                    turbodbn_services::note_images::attachments(&self.note_path, source.as_ref());
+                crate::context_menu::scoped(
+                    SharedString::from(format!("md-images-{}", self.cell.id)),
+                    div().child(markdown),
+                    move |mut menu, _, cx| {
+                        for (index, path) in attachments.iter().enumerate() {
+                            let view_path = path.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(crate::locale::tr(
+                                    cx,
+                                    "notes.image.view",
+                                    &[("number", &(index + 1).to_string())],
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    let path = view_path.clone();
+                                    window.open_dialog(cx, move |dialog, _, cx| {
+                                        dialog
+                                            .title(t(cx, "notes.image.title"))
+                                            .w(px(900.))
+                                            .child(
+                                                div()
+                                                    .id("note-image-viewer")
+                                                    .h(px(600.))
+                                                    .overflow_y_scroll()
+                                                    .child(img(path.clone()).max_w_full()),
+                                            )
+                                            .footer(|_, _, _, cx| {
+                                                vec![
+                                                    crate::feedback::actions()
+                                                        .child(crate::feedback::close_button(cx))
+                                                        .into_any_element(),
+                                                ]
+                                            })
+                                    });
+                                }),
+                            );
+                            let path = path.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(crate::locale::tr(
+                                    cx,
+                                    "notes.image.copy",
+                                    &[("number", &(index + 1).to_string())],
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    let path = path.clone();
+                                    let work = cx
+                                        .background_executor()
+                                        .spawn(async move { std::fs::read(path) });
+                                    cx.spawn(async move |cx| {
+                                        if let Ok(bytes) = work.await
+                                            && bytes.len()
+                                                <= turbodbn_services::note_images::MAX_IMAGE_BYTES
+                                        {
+                                            let _ = cx.update(|cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_image(
+                                                    &gpui::Image::from_bytes(
+                                                        gpui::ImageFormat::Png,
+                                                        bytes,
+                                                    ),
+                                                ))
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                }),
+                            );
+                        }
+                        menu
+                    },
+                )
                 .into_any_element()
             } else {
                 div().whitespace_normal().child(source).into_any_element()
             };
             let reading = div()
                 .id("note-reading-content")
+                .when(sql && self.results.is_some(), |el| {
+                    el.h(px(self.sql_editor_height()))
+                        .flex_shrink_0()
+                        .track_scroll(&self.sql_read_scroll)
+                        .overflow_y_scroll()
+                })
                 .min_h(px(36.))
                 .w_full()
                 .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -3395,11 +3549,89 @@ impl Render for CellView {
             );
         }
         if let Some(results) = &self.results {
+            if sql {
+                let height = self.sql_editor_height();
+                let total = if self.query_only {
+                    self.editor_height_limit.max(280.)
+                } else {
+                    self.editor_height_limit + 380.
+                };
+                body = body.on_drop(drop_sql_split).child(
+                    div()
+                        .id("sql-result-splitter")
+                        .relative()
+                        .child({
+                            let owner = cx.entity().downgrade();
+                            canvas(
+                                move |bounds, _, cx| {
+                                    let width = f32::from(bounds.size.width);
+                                    if owner
+                                        .read_with(cx, |this, _| {
+                                            (this.sql_split_width - width).abs() > 1.
+                                        })
+                                        .unwrap_or(false)
+                                    {
+                                        let owner = owner.clone();
+                                        cx.defer(move |cx| {
+                                            let _ = owner.update(cx, |this, cx| {
+                                                this.sql_split_width = width;
+                                                cx.notify();
+                                            });
+                                        });
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full()
+                        })
+                        .tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new(t(cx, "notes.sql.split_hint"))
+                                .build(window, cx)
+                        })
+                        .h(px(8.))
+                        .w_full()
+                        .flex_shrink_0()
+                        .cursor_row_resize()
+                        .border_y_1()
+                        .border_color(cx.theme().border)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                if event.click_count == 2 {
+                                    this.sql_split_ratio = None;
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_drag(
+                            SqlSplitDrag {
+                                owner: cx.entity().downgrade(),
+                                start: std::rc::Rc::new(std::cell::Cell::new(px(0.))),
+                                height,
+                                total,
+                                width: self.sql_split_width.max(100.),
+                            },
+                            |drag, _, window, cx| {
+                                cx.stop_propagation();
+                                drag.start.set(window.mouse_position().y);
+                                cx.new(|_| drag.clone())
+                            },
+                        ),
+                );
+            }
             body = body.child(
                 div()
                     .min_w_0()
                     .when(self.query_only, |b| b.flex_1().min_h_0())
-                    .when(!self.query_only, |b| b.h(px(380.)))
+                    .when(!self.query_only, |b| {
+                        b.h(px(if sql && self.sql_split_ratio.is_some() {
+                            (self.editor_height_limit + 380. - self.sql_editor_height()).max(140.)
+                        } else {
+                            380.
+                        }))
+                    })
                     .child(
                         AnyView::from(results.clone())
                             .cached(StyleRefinement::default().size_full()),

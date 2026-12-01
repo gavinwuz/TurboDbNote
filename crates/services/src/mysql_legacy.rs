@@ -1106,7 +1106,7 @@ unsafe fn legacy_workbench_rows_page(
                 values.push(value);
             }
             if bytes > crate::database::workbench::MAX_BYTES || out.values.len() >= 2000 {
-                return Err("结果超过预览上限（768 KiB）".into());
+                return Err("database.result_limit".into());
             }
             out.values.push(values);
         }

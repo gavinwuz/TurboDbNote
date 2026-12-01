@@ -111,20 +111,37 @@ impl Filter {
 }
 
 impl DatabaseView {
+    pub(in crate::database) fn global_connection_visible(&self, id: Uuid, cx: &App) -> bool {
+        let query = self.tree_object_query(cx);
+        if query.is_empty() {
+            return true;
+        }
+        if self.note_connection_state(id) != Some(true) {
+            return false;
+        }
+        if !matches!(
+            self.tree.filter.phase,
+            Phase::Ready | Phase::Empty | Phase::Unindexed
+        ) {
+            return true;
+        }
+        let Some(results) = &self.tree.filter.results else {
+            return true;
+        };
+        if results.request.query != query {
+            return true;
+        }
+        results
+            .pages
+            .get(&id)
+            .is_some_and(|page| !page.hits.is_empty() || !page.indexed || !page.complete)
+    }
     fn tree_filter_request(&self, cx: &App) -> Request {
         let mut sources = self
             .profiles
             .iter()
             .filter(|p| {
-                (cx.global::<crate::preferences::Preferences>()
-                    .database
-                    .sidebar_layout
-                    != crate::preferences::SidebarLayout::Split
-                    || self
-                        .selected_database
-                        .as_ref()
-                        .is_some_and(|(id, _)| *id == p.id))
-                    && p.kind != DatabaseKind::Redis
+                p.kind != DatabaseKind::Redis
                     && self.note_connection_state(p.id) == Some(true)
                     && self.tree.filter.visible.iter().any(|(id, _)| *id == p.id)
             })
@@ -142,6 +159,14 @@ impl DatabaseView {
                 .visible
                 .iter()
                 .filter(|(id, name)| {
+                    if cx
+                        .global::<crate::preferences::Preferences>()
+                        .database
+                        .sidebar_layout
+                        == crate::preferences::SidebarLayout::Split
+                    {
+                        return self.note_database_visible(*id, name);
+                    }
                     let scope = Scope {
                         id: *id,
                         database: name.clone(),
@@ -172,8 +197,34 @@ impl DatabaseView {
                 .collect(),
         }
     }
-    pub(super) fn tree_filter_update(&mut self, cx: &mut Context<Self>) {
-        if self.tree.filter.phase == Phase::Idle && !self.tree_object_query(cx).is_empty() {
+    pub(in crate::database) fn tree_filter_update(&mut self, cx: &mut Context<Self>) {
+        if cx
+            .global::<crate::preferences::Preferences>()
+            .database
+            .sidebar_layout
+            == crate::preferences::SidebarLayout::Split
+            && !self.tree_object_query(cx).is_empty()
+        {
+            self.tree.filter.visible = self
+                .profiles
+                .iter()
+                .filter(|p| self.note_connection_state(p.id) == Some(true))
+                .flat_map(|p| {
+                    self.directory_databases(p.id)
+                        .into_iter()
+                        .filter(move |name| {
+                            p.kind != DatabaseKind::PostgreSql || name == &p.database
+                        })
+                        .map(move |name| (p.id, name))
+                })
+                .collect();
+            if let Some((id, _)) = &self.selected_database {
+                self.tree
+                    .split_saved_scrolls
+                    .entry(*id)
+                    .or_insert_with(|| self.tree.scroll.0.borrow().base_handle.offset());
+            }
+        } else if self.tree.filter.phase == Phase::Idle && !self.tree_object_query(cx).is_empty() {
             self.tree.filter.visible = self
                 .tree
                 .rows
@@ -194,6 +245,11 @@ impl DatabaseView {
             if self.tree.filter.phase != Phase::Idle {
                 self.tree.filter.clear();
                 self.tree.revision += 1;
+                if let Some((id, _)) = &self.selected_database
+                    && let Some(offset) = self.tree.split_saved_scrolls.remove(id)
+                {
+                    self.tree.scroll.0.borrow().base_handle.set_offset(offset);
+                }
             }
             return;
         }

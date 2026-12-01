@@ -263,6 +263,9 @@ impl DatabaseView {
         if let Some(sender) = self.mcp_target.take() {
             let _ = sender.try_send(match result {
                 Ok(OperationResult::Workbench(reply)) => Ok(*reply),
+                Ok(OperationResult::Objects { items, cursor, .. }) => {
+                    Ok(Reply::RedisKeys { items, cursor })
+                }
                 Err(error) => Err(error),
                 _ => Err("mcp.failed".into()),
             });
@@ -307,7 +310,10 @@ impl DatabaseView {
             Ok(OperationResult::Workbench(reply)) => match *reply {
                 Reply::AccountGrants(_)
                 | Reply::CatalogPage { .. }
-                | Reply::TableCardDetails(_) => {}
+                | Reply::TableCardDetails(_)
+                | Reply::RedisDatabaseStats(_)
+                | Reply::RedisPrefixPlan { .. }
+                | Reply::RedisKeys { .. } => {}
                 Reply::Catalog { objects, notice } => {
                     self.browser.unknown_limit = !notice.is_empty();
                     for o in &objects {
@@ -463,6 +469,24 @@ impl DatabaseView {
                     notice.unwrap_or_else(|| format!("{} 个对象", self.object_items.len()));
             }
             Ok(OperationResult::Details(details)) => {
+                if let OperationKind::Details { database, object } = &kind
+                    && object.kind == "database"
+                    && self
+                        .note_profile(id)
+                        .is_some_and(|p| p.kind == DatabaseKind::Redis)
+                {
+                    feedback::details(
+                        feedback::DetailRequest {
+                            inspector: true,
+                            refresh: false,
+                            title: format!("Redis / DB {database}"),
+                            entries: details.clone(),
+                            text: String::new(),
+                        },
+                        cx,
+                    );
+                }
+
                 self.detail_scroll = UniformListScrollHandle::new();
                 self.object_details = details;
                 self.object_notice = "对象详情已更新".into();
@@ -869,31 +893,14 @@ if show_collation {
                 })
         });
     }
-    fn scan_redis(&mut self, id: Uuid, database: String, more: bool, cx: &mut Context<Self>) {
-        if !more {
-            let text = self.object_filter.read(cx).value().trim().to_string();
-            self.redis_pattern = if text.is_empty() { "*".into() } else { text };
-            self.object_items.clear();
-            self.object_cursor = None;
-        }
-        if self.object_items.len() >= 5000 {
-            return;
-        }
-        self.request_operation(
-            id,
-            OperationKind::Workbench(Box::new(workbench::Request {
-                database,
-                action: Action::RedisScan {
-                    cursor: if more {
-                        self.object_cursor.clone()
-                    } else {
-                        None
-                    },
-                    pattern: self.redis_pattern.clone(),
-                },
-            })),
-            cx,
-        );
+    pub(in crate::database) fn scan_redis(
+        &mut self,
+        id: Uuid,
+        database: String,
+        more: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.scan_redis_scope(id, database, more, cx);
     }
     pub(super) fn render_redis_tree(
         &self,
@@ -1087,6 +1094,8 @@ pub(super) fn is_metadata_read(kind: &OperationKind) -> bool {
                 | Action::Ddl(_)
                 | Action::NoteColumns(_)
                 | Action::RedisScan { .. }
+                | Action::RedisPrefixPrepare { .. }
+                | Action::RedisDatabaseStats
         ),
         OperationKind::CreateDatabase { .. } | OperationKind::CopyDatabase { .. } => false,
     }

@@ -221,6 +221,37 @@ pub(super) struct RedisDatabase {
     cluster: bool,
     catalog_limited: bool,
     current: i64,
+    prefix_plan: Option<(String, String, std::time::Instant, Vec<Vec<u8>>)>,
+}
+fn redis_contains_pattern(input: &str) -> String {
+    if input.is_empty() {
+        return "*".into();
+    }
+    if input
+        .bytes()
+        .any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
+    {
+        input.into()
+    } else {
+        format!("*{input}*")
+    }
+}
+#[cfg(test)]
+mod redis_pattern_tests {
+    #[test]
+    fn plain_text_matches_anywhere_and_explicit_globs_are_preserved() {
+        for (input, expected) in [
+            ("", "*"),
+            ("user", "*user*"),
+            ("订单:key", "*订单:key*"),
+            ("user:*", "user:*"),
+            ("a?b", "a?b"),
+            ("[ab]*", "[ab]*"),
+            ("a\\*b", "a\\*b"),
+        ] {
+            assert_eq!(super::redis_contains_pattern(input), expected);
+        }
+    }
 }
 impl RedisDatabase {
     pub async fn open(p: &Profile, password: &str) -> Result<(Self, ServerInfo), String> {
@@ -300,6 +331,7 @@ impl RedisDatabase {
             connection,
             cluster,
             catalog_limited: false,
+            prefix_plan: None,
             current,
         };
         let databases = if !p.database.is_empty() && !p.list_all_databases {
@@ -339,11 +371,13 @@ impl RedisDatabase {
             .query_async(&mut self.connection)
             .await;
         self.catalog_limited = result.is_err();
-        let count = result
+        let Some(count) = result
             .ok()
             .and_then(|r| r.get(1).and_then(|s| s.parse::<u32>().ok()))
-            .unwrap_or(1)
-            .min(512);
+        else {
+            return vec![self.current.to_string()];
+        };
+        let count = count.min(512);
         (0..count).map(|n| n.to_string()).collect()
     }
     pub async fn ping(&mut self) -> Result<(), String> {
@@ -379,6 +413,7 @@ impl RedisDatabase {
         if pattern.len() > 512 {
             return Err("Key 筛选模式超过 512 字节".into());
         }
+        let pattern = redis_contains_pattern(pattern);
         self.select(database).await?;
         let (next, keys): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
             .arg(cursor.unwrap_or("0"))
@@ -554,6 +589,180 @@ impl RedisDatabase {
                     .map(|v| {
                         OperationResult::Workbench(Box::new(super::workbench::Reply::RedisValue(v)))
                     }),
+                super::workbench::Action::RedisPrefixPrepare { prefix } => {
+                    if prefix.is_empty() || prefix.len() > 4096 || !prefix.ends_with(b":") {
+                        return Err("redis.directory.invalid".into());
+                    }
+                    self.select(&request.database).await?;
+                    self.prefix_plan = None;
+                    let mut pattern = Vec::new();
+                    for byte in prefix {
+                        if b"*?[]\\".contains(byte) {
+                            pattern.push(b'\\');
+                        }
+                        pattern.push(*byte);
+                    }
+                    pattern.push(b'*');
+                    let mut cursor = 0u64;
+                    let mut keys = std::collections::BTreeSet::new();
+                    let mut bytes = 0usize;
+                    let start = std::time::Instant::now();
+                    loop {
+                        let (next, page): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
+                            .arg(cursor)
+                            .arg("MATCH")
+                            .arg(&pattern)
+                            .arg("COUNT")
+                            .arg(200)
+                            .query_async(&mut self.connection)
+                            .await
+                            .map_err(|_| "redis.directory.scan_failed")?;
+                        for key in page {
+                            if key.starts_with(prefix) && !keys.contains(&key) {
+                                bytes += key.len();
+                                keys.insert(key);
+                            }
+                        }
+                        if keys.len() > 20000
+                            || bytes > 512 * 1024
+                            || start.elapsed().as_secs() > 60
+                        {
+                            return Err("redis.directory.limit".into());
+                        }
+                        cursor = next;
+                        if cursor == 0 {
+                            break;
+                        }
+                    }
+                    let token = uuid::Uuid::new_v4().to_string();
+                    let count = keys.len();
+                    self.prefix_plan = Some((
+                        token.clone(),
+                        request.database.clone(),
+                        std::time::Instant::now(),
+                        keys.into_iter().collect(),
+                    ));
+                    Ok(OperationResult::Workbench(Box::new(
+                        super::workbench::Reply::RedisPrefixPlan { token, count },
+                    )))
+                }
+                super::workbench::Action::RedisPrefixDelete { token, confirmed } => {
+                    if !confirmed {
+                        return Err("redis.directory.confirm".into());
+                    }
+                    let Some((saved, database, time, keys)) = self.prefix_plan.take() else {
+                        return Err("redis.directory.expired".into());
+                    };
+                    if saved != *token
+                        || database != request.database
+                        || time.elapsed().as_secs() > 300
+                    {
+                        return Err("redis.directory.expired".into());
+                    }
+                    self.select(&database).await?;
+                    for batch in keys.chunks(100) {
+                        let mut pipeline = redis::pipe();
+                        for key in batch {
+                            pipeline.cmd("UNLINK").arg(key);
+                        }
+                        pipeline
+                            .query_async::<Vec<u64>>(&mut self.connection)
+                            .await
+                            .map_err(|_| "redis.directory.partial")?;
+                    }
+                    Ok(OperationResult::Workbench(Box::new(
+                        super::workbench::Reply::Executed,
+                    )))
+                }
+                super::workbench::Action::RedisCreate {
+                    key,
+                    kind,
+                    member,
+                    value,
+                    ttl,
+                    confirmed,
+                } => {
+                    if !confirmed
+                        || key.is_empty()
+                        || key.len() > 4096
+                        || value.len() > 65536
+                        || member.len() > 65536
+                        || !matches!(kind.as_str(), "string" | "hash" | "list" | "set" | "zset")
+                        || ttl.is_some_and(|v| v == 0 || v > 2147483647)
+                        || kind == "zset" && !member.parse::<f64>().is_ok_and(f64::is_finite)
+                    {
+                        return Err("redis.write_invalid".into());
+                    }
+                    self.select(&request.database).await?;
+                    let script = "if redis.call('EXISTS',KEYS[1])~=0 then return 0 end;local t=ARGV[1];if t=='string' then redis.call('SET',KEYS[1],ARGV[3]) elseif t=='hash' then redis.call('HSET',KEYS[1],ARGV[2],ARGV[3]) elseif t=='list' then redis.call('RPUSH',KEYS[1],ARGV[3]) elseif t=='set' then redis.call('SADD',KEYS[1],ARGV[3]) else redis.call('ZADD',KEYS[1],ARGV[2],ARGV[3]) end;if ARGV[4]~='' then redis.call('EXPIRE',KEYS[1],ARGV[4]) end;return 1";
+                    let created: i64 = redis::cmd("EVAL")
+                        .arg(script)
+                        .arg(1)
+                        .arg(key)
+                        .arg(kind)
+                        .arg(member)
+                        .arg(value)
+                        .arg(ttl.map(|v| v.to_string()).unwrap_or_default())
+                        .query_async(&mut self.connection)
+                        .await
+                        .map_err(|_| "redis.write_failed")?;
+                    if created != 1 {
+                        return Err("redis.write_conflict".into());
+                    }
+                    Ok(OperationResult::Workbench(Box::new(
+                        super::workbench::Reply::Executed,
+                    )))
+                }
+                super::workbench::Action::RedisDatabaseStats => {
+                    let names = self.databases().await;
+                    let info: Result<String, _> = redis::cmd("INFO")
+                        .arg("keyspace")
+                        .query_async(&mut self.connection)
+                        .await;
+                    let mut stats = std::collections::BTreeMap::new();
+                    if let Ok(info) = &info {
+                        for line in info.lines() {
+                            if let Some((name, values)) = line.split_once(':')
+                                && let Some(index) = name.strip_prefix("db")
+                                && index.parse::<u32>().is_ok()
+                            {
+                                let value = |key: &str| {
+                                    values.split(',').find_map(|part| {
+                                        part.strip_prefix(key)?.trim().parse::<u64>().ok()
+                                    })
+                                };
+                                stats.insert(
+                                    index.to_string(),
+                                    (value("keys="), value("expires="), value("avg_ttl=")),
+                                );
+                            }
+                        }
+                    }
+                    let mut names = names;
+                    names.extend(stats.keys().cloned());
+                    names.push(self.current.to_string());
+                    names.sort_by_key(|name| name.parse::<u32>().unwrap_or(u32::MAX));
+                    names.dedup();
+                    if self.cluster {
+                        names = vec!["0".into()];
+                    }
+                    Ok(OperationResult::Workbench(Box::new(
+                        super::workbench::Reply::RedisDatabaseStats(
+                            names
+                                .into_iter()
+                                .map(|name| {
+                                    let (keys, expires, ttl) =
+                                        stats.get(&name).copied().unwrap_or(if info.is_ok() {
+                                            (Some(0), Some(0), None)
+                                        } else {
+                                            (None, None, None)
+                                        });
+                                    (name, keys, expires, ttl)
+                                })
+                                .collect(),
+                        ),
+                    )))
+                }
                 super::workbench::Action::RedisScan { cursor, pattern } => {
                     self.scan(&request.database, cursor.as_deref(), pattern)
                         .await
@@ -575,6 +784,25 @@ impl RedisDatabase {
             }
             OperationKind::Details { database, object } => {
                 self.select(database).await?;
+                if object.kind == "database" {
+                    let count: u64 = redis::cmd("DBSIZE")
+                        .query_async(&mut self.connection)
+                        .await
+                        .map_err(network)?;
+                    return Ok(OperationResult::Details(vec![
+                        ("Database".into(), database.clone()),
+                        ("Keys (DBSIZE)".into(), count.to_string()),
+                        (
+                            "Scope".into(),
+                            if self.cluster {
+                                "Current cluster node"
+                            } else {
+                                "Selected logical database"
+                            }
+                            .into(),
+                        ),
+                    ]));
+                }
                 let key = object.key.as_deref().unwrap_or(object.name.as_bytes());
                 let kind: String = redis::cmd("TYPE")
                     .arg(key)

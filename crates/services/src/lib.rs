@@ -156,3 +156,5 @@ pub mod access_mode;
 pub mod timeout_policy;
 
 mod bundle_download;
+
+pub mod note_images;

@@ -606,7 +606,12 @@ impl Paragraph {
                     );
                 }
                 child_nodes.push(
-                    img(image.url.clone())
+                    img(if let Some(path)=image.url.strip_prefix("file:///") {
+                        let path=path.replace("%20"," ").replace("%28","(").replace("%29",")").replace("%23","#").replace("%25","%");
+                        #[cfg(not(windows))]
+                        let path=format!("/{path}");
+                        gpui::ImageSource::from(std::path::PathBuf::from(path))
+                    }else{gpui::ImageSource::from(image.url.clone())})
                         .id(ix)
                         .object_fit(ObjectFit::Contain)
                         .max_w(relative(1.))

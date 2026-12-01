@@ -52,7 +52,31 @@ impl EventEmitter<ClearNoteResults> for TableView {}
 impl EventEmitter<TableDraftChanged> for TableView {}
 pub struct FilterSqlReady(pub String);
 impl EventEmitter<FilterSqlReady> for TableView {}
+fn excel_tsv_field(value: &str) -> String {
+    if value.contains(['\t', '\r', '\n', '"']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+#[cfg(test)]
+mod excel_copy_tests {
+    #[test]
+    fn fields_preserve_excel_delimiters_and_unicode() {
+        assert_eq!(super::excel_tsv_field("中文"), "中文");
+        assert_eq!(super::excel_tsv_field("a\tb\nc\"d"), "\"a\tb\nc\"\"d\"");
+        assert_eq!(super::excel_tsv_field(""), "");
+    }
+}
+#[derive(Clone, Default)]
+struct CopySelection {
+    rows: std::collections::BTreeSet<usize>,
+    columns: std::collections::BTreeSet<usize>,
+    anchor: Option<(usize, usize)>,
+    all: bool,
+}
 pub struct TableView {
+    copy_selection: CopySelection,
     _lifetime: crate::lifecycle::Guard,
     cards: Vec<workbench::Object>,
     cards_more: bool,
@@ -326,6 +350,21 @@ impl TableView {
         }
         cx.notify();
     }
+    pub(crate) fn can_detach(&self) -> bool {
+        matches!(self.target.mode, Mode::Grid | Mode::Cards | Mode::Er)
+            && matches!(
+                self.target.kind,
+                turbodbn_services::DatabaseKind::MySql
+                    | turbodbn_services::DatabaseKind::PostgreSql
+                    | turbodbn_services::DatabaseKind::Sqlite
+                    | turbodbn_services::DatabaseKind::ClickHouse
+            )
+            && !self.filter_only
+            && self.mongo.is_none()
+    }
+    pub(crate) fn transfer_busy(&self) -> bool {
+        self.busy || self.committing || self.restore_connection.is_some()
+    }
     pub(crate) fn staged(&self) -> bool {
         self.index_pending || !self.changes.is_empty()
     }
@@ -467,6 +506,7 @@ impl TableView {
             }
         });
         Self {
+            copy_selection: Default::default(),
             cards: vec![],
             cards_more: false,
             cards_offset: 0,
@@ -746,6 +786,7 @@ impl TableView {
                 } else {
                     None
                 };
+                self.copy_selection = Default::default();
                 self.rows = page.rows;
                 self.offset = page.offset;
                 self.more = page.cursor.is_some();
@@ -782,6 +823,7 @@ impl TableView {
             }) => {
                 self.sync_pager_inputs = true;
                 self.last_options = self.options.clone();
+                self.copy_selection = Default::default();
                 self.rows = rows;
                 self.schema = Some(schema);
                 self.offset = offset;
@@ -823,6 +865,7 @@ impl TableView {
                 more,
                 sql,
             }) => {
+                self.copy_selection = Default::default();
                 self.rows = rows;
                 self.offset = offset;
                 self.more = more;
@@ -1174,10 +1217,99 @@ impl TableView {
         });
         cx.notify();
     }
+    fn select_copy_axis(
+        &mut self,
+        index: usize,
+        column: bool,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if column {
+            self.copy_selection.rows.clear();
+        } else {
+            self.copy_selection.columns.clear();
+        }
+        self.copy_selection.all = false;
+        let anchor = self.copy_selection.anchor;
+        let set = if column {
+            &mut self.copy_selection.columns
+        } else {
+            &mut self.copy_selection.rows
+        };
+        if modifiers.shift {
+            if !modifiers.control {
+                set.clear();
+            }
+            let start = anchor
+                .map(|(r, c)| if column { c } else { r })
+                .unwrap_or(index);
+            set.extend(start.min(index)..=start.max(index));
+        } else {
+            if !modifiers.control {
+                set.clear();
+            }
+            if !set.insert(index) {
+                set.remove(&index);
+            }
+            self.copy_selection.anchor = Some(if column { (0, index) } else { (index, 0) });
+        }
+        self.focus.focus(window);
+        self.sync_grid(cx);
+    }
+    fn copy_selection_tsv(&self, cx: &mut App) {
+        let data = self.display_rows();
+        let selection = &self.copy_selection;
+        let rows = if selection.all || !selection.columns.is_empty() {
+            (0..data.values.len()).collect::<Vec<_>>()
+        } else if !selection.rows.is_empty() {
+            selection.rows.iter().copied().collect()
+        } else {
+            self.selected.map(|(r, _)| vec![r]).unwrap_or_default()
+        };
+        let columns = if selection.all || !selection.rows.is_empty() {
+            (0..data.columns.len()).collect::<Vec<_>>()
+        } else if !selection.columns.is_empty() {
+            selection.columns.iter().copied().collect()
+        } else {
+            self.selected.map(|(_, c)| vec![c]).unwrap_or_default()
+        };
+        let text = rows
+            .into_iter()
+            .filter_map(|r| data.values.get(r))
+            .map(|row| {
+                columns
+                    .iter()
+                    .map(|c| excel_tsv_field(row.get(*c).and_then(|v| v.as_deref()).unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let text = if selection.all {
+            format!(
+                "{}\r\n{text}",
+                data.columns
+                    .iter()
+                    .map(|name| excel_tsv_field(name))
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            )
+        } else {
+            text
+        };
+        if text.len() > 32 * 1024 * 1024 {
+            crate::feedback::error(t(cx, "grid.copy.too_large"), cx);
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        crate::feedback::success(t(cx, "feedback.copied"), cx);
+    }
     fn select_cell(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.mongo.is_some() && !self.select_mongo_node(row, col, cx) {
             return;
         }
+        self.copy_selection = Default::default();
         self.selected = Some((row, col));
         self.focus.focus(window);
         self.sync_selection(cx);
@@ -1225,6 +1357,9 @@ impl TableView {
             })
     }
     fn can_edit_row(&self, row: usize) -> bool {
+        if self.target.kind == turbodbn_services::DatabaseKind::Redis {
+            return self.redis_can_edit_row(row);
+        }
         if row >= self.rows.values.len() {
             self.can_insert()
         } else {
@@ -1289,6 +1424,11 @@ impl TableView {
         });
     }
     fn edit_cell(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.target.kind == turbodbn_services::DatabaseKind::Redis {
+            self.selected = Some((row, col));
+            self.redis_edit(false, window, cx);
+            return;
+        }
         if self.mongo.is_some() {
             self.open_mongo_node(row, col, cx);
             return;
@@ -1538,6 +1678,9 @@ impl TableView {
         });
     }
     fn can_delete_row(&self, row: usize) -> bool {
+        if self.target.kind == turbodbn_services::DatabaseKind::Redis {
+            return false;
+        }
         !self
             .schema
             .as_ref()
@@ -2150,7 +2293,13 @@ impl TableView {
 }
 impl TableView {
     fn grid_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus.is_focused(window) {
+        if !self.focus.is_focused(window)
+            && !self
+                .grid_state
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        {
             return;
         }
         if self.notebook.is_none()
@@ -2165,14 +2314,23 @@ impl TableView {
             }
             return;
         }
-        let Some((row, col)) = self.selected else {
-            return;
-        };
-        if event.keystroke.key.eq_ignore_ascii_case("c") && event.keystroke.modifiers.control {
-            self.copy(row, col, "cell", cx);
+        if event.keystroke.key.eq_ignore_ascii_case("a") && event.keystroke.modifiers.control {
+            self.copy_selection = CopySelection {
+                all: true,
+                ..Default::default()
+            };
+            self.sync_grid(cx);
             cx.stop_propagation();
             return;
         }
+        if event.keystroke.key.eq_ignore_ascii_case("c") && event.keystroke.modifiers.control {
+            self.copy_selection_tsv(cx);
+            cx.stop_propagation();
+            return;
+        }
+        let Some((row, col)) = self.selected else {
+            return;
+        };
         if event.keystroke.key.eq_ignore_ascii_case("f2") {
             self.edit_cell(row, col, window, cx);
             cx.stop_propagation();

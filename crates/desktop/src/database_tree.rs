@@ -1,4 +1,6 @@
-//! Independent, bounded scopes for the merged navigation tree. No implicit connections.
+#[path = "redis_tree.rs"]
+mod redis_tree;
+// Independent, bounded scopes for the merged navigation tree. No implicit connections.
 use super::*;
 use crate::locale::{t, tr};
 use gpui_component::Sizable;
@@ -63,6 +65,13 @@ struct DatabaseFilter {
 #[derive(Default)]
 pub(super) struct Tree {
     database_filters: HashMap<Uuid, DatabaseFilter>,
+    redis_stats: HashMap<Uuid, (u64, Vec<workbench::RedisDbStat>)>,
+    redis_stats_loading: HashSet<Uuid>,
+    redis_show_empty: HashSet<Uuid>,
+    redis_pages: HashMap<Scope, redis_tree::RedisPage>,
+    redis_inputs: HashMap<Scope, Entity<InputState>>,
+    redis_key_filters: HashSet<(Uuid, String)>,
+    split_saved_scrolls: HashMap<Uuid, Point<Pixels>>,
     databases: HashMap<Uuid, DatabaseNames>,
     search_scope: controls::SearchScope,
     filter: search::Filter,
@@ -87,6 +96,10 @@ enum Row {
     User(Scope, Object),
     UsersPage(Scope),
     DatabaseFilter(Uuid),
+    RedisKey(Scope, ObjectItem),
+    RedisFolder(Scope, String, usize),
+    RedisControls(Scope),
+    RedisLoad(Scope),
     DatabaseMore(Uuid),
     Category(Scope, String),
     Object(Scope, String, Object),
@@ -356,6 +369,26 @@ impl DatabaseView {
         self.note_generation(scope.id) == scope.generation
             && self.note_connection_state(scope.id) == Some(true)
     }
+    pub(crate) fn create_redis_key(
+        &self,
+        id: Uuid,
+        generation: u64,
+        database: String,
+        kind: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = Scope {
+            id,
+            generation,
+            database,
+        };
+        if !self.tree_scope_current(&scope) {
+            feedback::error(t(cx, "mcp.stale"), cx);
+            return;
+        }
+        self.redis_create_dialog(scope, kind, window, cx);
+    }
     fn tree_select(&mut self, scope: &Scope, cx: &mut Context<Self>) -> bool {
         if !self.tree_scope_current(scope) {
             return false;
@@ -375,6 +408,14 @@ impl DatabaseView {
         self.retire_browser(cx);
         self.clear_object_view();
         self.selected_database = Some((scope.id, scope.database.clone()));
+        if self
+            .note_profile(scope.id)
+            .is_some_and(|p| p.kind == DatabaseKind::Redis)
+            && !self.tree.redis_pages.contains_key(scope)
+        {
+            self.scan_redis(scope.id, scope.database.clone(), false, cx);
+        }
+
         self.navigation
             .databases
             .insert(scope.id, scope.database.clone());
@@ -403,6 +444,17 @@ impl DatabaseView {
         open
     }
     fn tree_refresh_database(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if self
+            .note_profile(scope.id)
+            .is_some_and(|p| p.kind == DatabaseKind::Redis)
+        {
+            if self.tree_select(&scope, cx) {
+                self.tree.redis_stats.remove(&scope.id);
+                self.load_redis_stats(scope.id, cx);
+                self.scan_redis(scope.id, scope.database, false, cx);
+            }
+            return;
+        }
         let mut categories = self
             .tree
             .pages
@@ -811,6 +863,17 @@ impl DatabaseView {
                 .unwrap_or_default();
             self.tree.scroll_layout = Some(layout);
         }
+        let redis = self
+            .profiles
+            .iter()
+            .filter(|p| {
+                p.kind == DatabaseKind::Redis && self.note_connection_state(p.id) == Some(true)
+            })
+            .map(|p| p.id)
+            .collect::<Vec<_>>();
+        for id in redis {
+            self.load_redis_stats(id, cx);
+        }
         self.tree_filter_update(cx);
         let filtering = !self.tree_object_query(cx).is_empty();
         let valid: HashSet<_> = self
@@ -823,13 +886,36 @@ impl DatabaseView {
             .pages
             .retain(|(s, _), _| valid.contains(&(s.id, s.generation)));
         self.tree
+            .redis_pages
+            .retain(|s, _| valid.contains(&(s.id, s.generation)));
+        self.tree
+            .redis_inputs
+            .retain(|s, _| valid.contains(&(s.id, s.generation)));
+        self.tree
             .database_filters
             .retain(|id, _| self.profiles.iter().any(|profile| profile.id == *id));
+        self.tree
+            .split_saved_scrolls
+            .retain(|id, _| self.profiles.iter().any(|p| p.id == *id));
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         split.hash(&mut hasher);
         if split {
             selected.hash(&mut hasher);
+        }
+        if self.selected_database.as_ref().is_some_and(|(id, _)| {
+            self.note_profile(*id)
+                .is_some_and(|p| p.kind == DatabaseKind::Redis)
+        }) {
+            self.object_cursor.hash(&mut hasher);
+            self.active_operation
+                .as_ref()
+                .map(|(id, request, _)| (*id, *request))
+                .hash(&mut hasher);
+            for item in &self.object_items {
+                item.name.hash(&mut hasher);
+                item.key.hash(&mut hasher);
+            }
         }
         self.tree.revision.hash(&mut hasher);
         self.tree.search_scope.hash(&mut hasher);
@@ -918,7 +1004,9 @@ impl DatabaseView {
                     continue;
                 }
                 for p in self.profiles.iter().filter(|p| self.group_key(p) == group) {
-                    if (split && selected != Some(p.id)) || !self.connection_matches(p, &search) {
+                    if (split && selected != Some(p.id))
+                        || (!split && !self.connection_matches(p, &search))
+                    {
                         continue;
                     }
                     if !split {
@@ -951,6 +1039,21 @@ impl DatabaseView {
                     {
                         let rule = self.tree_database_rule(p.id);
                         let mut names = self.directory_databases(p.id);
+                        if p.kind == DatabaseKind::Redis
+                            && let Some((generation, stats)) = self.tree.redis_stats.get(&p.id)
+                            && *generation == self.note_generation(p.id)
+                        {
+                            names = stats
+                                .iter()
+                                .filter(|(name, count, _, _)| {
+                                    self.tree.redis_show_empty.contains(&p.id)
+                                        || *count != Some(0)
+                                        || self.selected_database.as_ref()
+                                            == Some(&(p.id, name.clone()))
+                                })
+                                .map(|(name, _, _, _)| name.clone())
+                                .collect();
+                        }
                         if names.is_empty() && p.is_file_database() {
                             names.push(
                                 PathBuf::from(&p.sqlite_path)
@@ -970,12 +1073,16 @@ impl DatabaseView {
                             rows.push(Row::DatabaseFilter(p.id));
                         }
                         if let Some(state) = self.tree.databases.get(&p.id).filter(|state| {
-                            state.loaded
+                            p.kind != DatabaseKind::Redis
+                                && state.loaded
                                 && state.generation == self.note_generation(p.id)
                                 && state.rule == rule
                                 && state.query == database_query
                         }) {
                             names = state.names.clone();
+                        }
+                        if p.kind == DatabaseKind::Redis {
+                            names.sort_by_key(|name| name.parse::<u32>().unwrap_or(u32::MAX));
                         }
                         names.retain(|name| {
                             rule.matches(name)
@@ -997,6 +1104,22 @@ impl DatabaseView {
                             };
                             rows.push(Row::Database(scope.clone()));
                             if !self.navigation.tree_nodes.contains(&scope.key("database")) {
+                                continue;
+                            }
+                            if p.kind == DatabaseKind::Redis {
+                                if self
+                                    .tree
+                                    .redis_key_filters
+                                    .contains(&(p.id, scope.database.clone()))
+                                {
+                                    rows.push(Row::RedisControls(scope.clone()));
+                                }
+                                self.append_redis_rows(&scope, &mut rows);
+                                if self.tree.redis_pages.get(&scope).is_none_or(|p| {
+                                    p.busy || p.cursor.is_some() || p.error.is_some()
+                                }) {
+                                    rows.push(Row::RedisLoad(scope.clone()));
+                                }
                                 continue;
                             }
                             let version = self
@@ -1467,11 +1590,34 @@ impl DatabaseView {
                     )
                     .into_any_element()
             }
+            Row::RedisFolder(scope, prefix, depth) => {
+                self.redis_folder_row(scope, prefix, depth, cx)
+            }
+            Row::RedisControls(scope) => self.redis_controls_row(scope, cx),
+            Row::RedisLoad(scope) => self.redis_load_row(scope, cx),
+            Row::RedisKey(scope, key) => self.redis_key_row(scope, key, cx),
             Row::DatabaseFilter(id) => {
                 let Some(filter) = self.tree.database_filters.get(&id) else {
                     return div().into_any_element();
                 };
                 let input = filter.input.clone();
+                let filter_control = if self
+                    .note_profile(id)
+                    .is_some_and(|p| p.kind == DatabaseKind::Redis)
+                {
+                    self.redis_database_filter_menu(id, cx)
+                } else {
+                    Button::new(SharedString::from(format!("database-rule-{id}")))
+                        .ghost()
+                        .small()
+                        .icon(IconName::Settings2)
+                        .selected(self.tree_database_rule(id).enabled)
+                        .tooltip(t(cx, "database.rule.title"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.database_rule_dialog(id, window, cx)
+                        }))
+                        .into_any_element()
+                };
                 div()
                     .pl(px(36.))
                     .pr_1()
@@ -1485,17 +1631,7 @@ impl DatabaseView {
                             .flex_1()
                             .min_w_0(),
                     )
-                    .child(
-                        Button::new(SharedString::from(format!("database-rule-{id}")))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Settings2)
-                            .selected(self.tree_database_rule(id).enabled)
-                            .tooltip(t(cx, "database.rule.title"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.database_rule_dialog(id, window, cx)
-                            })),
-                    )
+                    .child(filter_control)
                     .capture_action(cx.listener(
                         move |this, _: &gpui_component::input::Escape, window, cx| {
                             if input.update(cx, |input, cx| {
@@ -1540,7 +1676,8 @@ impl DatabaseView {
                         self.tree
                             .pages
                             .iter()
-                            .any(|((s, _), page)| s == &scope && !page.busy.is_empty()),
+                            .any(|((s, _), page)| s == &scope && !page.busy.is_empty())
+                            || self.tree.redis_pages.get(&scope).is_some_and(|p| p.busy),
                     )
                     .ghost()
                     .w_full()
@@ -1556,7 +1693,15 @@ impl DatabaseView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.tree_select(&selected, cx) {
                             this.tree.filter.collapsed.remove(&key);
-                            this.tree_toggle(key.clone(), cx);
+                            let opened = this.tree_toggle(key.clone(), cx);
+                            if opened
+                                && this
+                                    .note_profile(selected.id)
+                                    .is_some_and(|p| p.kind == DatabaseKind::Redis)
+                                && !this.tree.redis_pages.contains_key(&selected)
+                            {
+                                this.scan_redis(selected.id, selected.database.clone(), false, cx);
+                            }
                         }
                     }));
                 let refresh_scope = scope.clone();
@@ -1615,10 +1760,24 @@ impl DatabaseView {
                                 this.tree_refresh_database(refresh_scope.clone(), cx)
                             })),
                     );
+                let button = if profile.is_some_and(|p| p.kind == DatabaseKind::Redis) {
+                    div()
+                        .h_flex()
+                        .w_full()
+                        .child(div().flex_1().min_w_0().child(button))
+                        .child(self.redis_database_actions(scope.clone(), cx))
+                        .into_any_element()
+                } else {
+                    button.into_any_element()
+                };
                 crate::context_menu::scoped(
                     SharedString::from(scope.key("database-menu")),
                     button,
                     move |mut menu, _, cx| {
+                        if let Some(profile)=owner.upgrade().and_then(|owner|owner.read(cx).note_profile(scope.id).cloned()) && profile.kind==DatabaseKind::Redis {
+                            let owner=owner.clone();let scope=scope.clone();
+                            return menu.item(PopupMenuItem::new(t(cx,"redis.stats.title")).on_click(move|_,_,cx|{let _=owner.update(cx,|this,cx|{this.request_operation(scope.id,OperationKind::Details{database:scope.database.clone(),object:ObjectItem::new(String::new(),scope.database.clone(),"database".into())},cx);});}));
+                        }
                         for (label, action, enabled) in [
                             ("dbwork.database.new", "create", create),
                             ("dbwork.database.copy", "copy", copy),

@@ -21,30 +21,14 @@ impl SearchScope {
     }
 }
 impl DatabaseView {
-    pub(super) fn tree_object_query(&self, cx: &App) -> String {
-        if cx
-            .global::<crate::preferences::Preferences>()
-            .database
-            .sidebar_layout
-            == crate::preferences::SidebarLayout::Split
-        {
-            return String::new();
-        }
+    pub(in crate::database) fn tree_object_query(&self, cx: &App) -> String {
         if self.tree.search_scope == SearchScope::Connections {
             String::new()
         } else {
             self.tree_filter.read(cx).value().trim().to_lowercase()
         }
     }
-    pub(super) fn tree_connection_query(&self, cx: &App) -> String {
-        if cx
-            .global::<crate::preferences::Preferences>()
-            .database
-            .sidebar_layout
-            == crate::preferences::SidebarLayout::Split
-        {
-            return String::new();
-        }
+    pub(in crate::database) fn tree_connection_query(&self, cx: &App) -> String {
         if self.tree.search_scope == SearchScope::Connections {
             self.tree_filter.read(cx).value().trim().to_lowercase()
         } else {
@@ -58,7 +42,7 @@ impl DatabaseView {
             .cloned()
             .unwrap_or_default()
     }
-    pub(super) fn tree_search_control(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::database) fn tree_search_control(&self, cx: &mut Context<Self>) -> AnyElement {
         let owner = cx.entity().downgrade();
         let selected = self.tree.search_scope;
         div()

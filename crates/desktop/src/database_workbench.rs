@@ -588,7 +588,7 @@ impl DatabaseView {
             );
         if profile
             .as_ref()
-            .is_none_or(|p| !matches!(p.kind, DatabaseKind::Redis | DatabaseKind::External))
+            .is_none_or(|p| p.kind != DatabaseKind::External)
         {
             return body
                 .child(self.render_database_navigation_tree(true, window, cx))

@@ -98,6 +98,7 @@ pub struct TextView {
     selectable: bool,
     word_selectable: bool,
     scrollable: bool,
+    scrollbar_visible: bool,
     code_block_actions: Option<Arc<CodeBlockActionsFn>>,
 }
 
@@ -443,6 +444,7 @@ impl TextView {
             selectable: false,
             word_selectable: false,
             scrollable: false,
+            scrollbar_visible: true,
             code_block_actions: None,
         }
     }
@@ -475,6 +477,7 @@ impl TextView {
             selectable: false,
             word_selectable: false,
             scrollable: false,
+            scrollbar_visible: true,
             code_block_actions: None,
         }
     }
@@ -533,6 +536,10 @@ impl TextView {
     ///
     /// The TextView will expand to fit all content, no scrollbar.
     /// This mode is suitable for small content, such as a few lines of text, a label, etc.
+    /// Actual virtual-list scroll state, for hosts with a persistent scrollbar.
+    /// Hide the built-in scrollbar when a host supplies its own scrollbar.
+    pub fn scrollbar_visible(mut self,visible:bool)->Self {self.scrollbar_visible=visible;self}
+    pub fn scroll_handle(&self,cx:&App)->ListState {self.state.read(cx).list_state.clone()}
     pub fn scrollable(mut self, scrollable: bool) -> Self {
         self.scrollable = scrollable;
         self
@@ -684,7 +691,7 @@ impl Element for TextView {
                 state: self.state.clone(),
             })
             .refine_style(&self.style)
-            .vertical_scrollbar(list_state)
+            .when(self.scrollbar_visible,|el|el.vertical_scrollbar(list_state))
             .into_any_element();
         let layout_id = el.request_layout(window, cx);
         (layout_id, el)

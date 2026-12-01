@@ -273,7 +273,311 @@ fn transform(source: &str, range: Range<usize>, format: Format) -> Edit {
         }
     }
 }
+fn excel_markdown(text: &str, heading: &str) -> Option<String> {
+    if !text.contains('\t') || text.len() > 1024 * 1024 {
+        return None;
+    }
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(text.as_bytes());
+    let rows = reader.records().collect::<Result<Vec<_>, _>>().ok()?;
+    let columns = rows.iter().map(|r| r.len()).max()?;
+    if !(2..=128).contains(&columns) || rows.len() > 2000 {
+        return None;
+    }
+    let escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('\\', "\\\\")
+            .replace('|', "\\|")
+            .replace("\r\n", "<br>")
+            .replace(['\r', '\n'], "<br>")
+    };
+    let mut out = format!(
+        "| {} |\n| {} |\n",
+        (1..=columns)
+            .map(|i| format!("{heading} {i}"))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        vec!["---"; columns].join(" | ")
+    );
+    for row in rows {
+        out.push_str(&format!(
+            "| {} |\n",
+            (0..columns)
+                .map(|i| escape(row.get(i).unwrap_or("")))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        ));
+    }
+    Some(out)
+}
+#[cfg(windows)]
+fn clipboard_image_files() -> Vec<std::path::PathBuf> {
+    use windows_sys::Win32::{
+        System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+        UI::Shell::DragQueryFileW,
+    };
+    // Read only explicit file-drop entries. Clipboard ownership remains with Windows.
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return vec![];
+        }
+        let handle = GetClipboardData(15);
+        let mut paths = vec![];
+        if !handle.is_null() {
+            let count = DragQueryFileW(handle, 0xffffffff, std::ptr::null_mut(), 0);
+            if count <= 16 {
+                for i in 0..count {
+                    let len = DragQueryFileW(handle, i, std::ptr::null_mut(), 0);
+                    if len > 32768 {
+                        continue;
+                    }
+                    let mut buffer = vec![0u16; len as usize + 1];
+                    DragQueryFileW(handle, i, buffer.as_mut_ptr(), len + 1);
+                    paths.push(std::path::PathBuf::from(String::from_utf16_lossy(
+                        &buffer[..len as usize],
+                    )));
+                }
+            }
+        }
+        CloseClipboard();
+        paths
+    }
+}
+#[cfg(not(windows))]
+fn clipboard_image_files() -> Vec<std::path::PathBuf> {
+    vec![]
+}
+#[cfg(windows)]
+fn clipboard_screenshot() -> Result<Option<Vec<u8>>, String> {
+    use windows_sys::Win32::{
+        Graphics::Gdi::{
+            BITMAP, BITMAPINFO, DIB_RGB_COLORS, GetDC, GetDIBits, GetObjectW, ReleaseDC,
+        },
+        System::{
+            DataExchange::{
+                CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+                RegisterClipboardFormatW,
+            },
+            Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+        },
+    };
+    unsafe {
+        let mut opened = false;
+        for attempt in 0..3 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        if !opened {
+            return Err("notes.image.clipboard_busy".into());
+        }
+        struct Close;
+        impl Drop for Close {
+            fn drop(&mut self) {
+                unsafe {
+                    CloseClipboard();
+                }
+            }
+        }
+        let _close = Close;
+        let png_name = "PNG\0".encode_utf16().collect::<Vec<_>>();
+        let png = RegisterClipboardFormatW(png_name.as_ptr());
+        for format in [png, 17, 8] {
+            if IsClipboardFormatAvailable(format) == 0 {
+                continue;
+            }
+            let handle = GetClipboardData(format);
+            if handle.is_null() {
+                continue;
+            }
+            let size = GlobalSize(handle);
+            if size == 0 || size > 160 * 1024 * 1024 {
+                continue;
+            }
+            let ptr = GlobalLock(handle);
+            if ptr.is_null() {
+                continue;
+            }
+            let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
+            GlobalUnlock(handle);
+            if format == png {
+                return Ok(Some(bytes));
+            }
+            return turbodbn_services::note_images::dib_to_bmp(&bytes).map(Some);
+        }
+        if IsClipboardFormatAvailable(2) != 0 {
+            let handle = GetClipboardData(2);
+            if handle.is_null() {
+                return Err("notes.image.invalid".into());
+            }
+            let mut bitmap: BITMAP = std::mem::zeroed();
+            if GetObjectW(
+                handle,
+                std::mem::size_of::<BITMAP>() as i32,
+                &mut bitmap as *mut _ as *mut _,
+            ) == 0
+            {
+                return Err("notes.image.invalid".into());
+            }
+            let width = bitmap.bmWidth;
+            let height = bitmap.bmHeight;
+            if width <= 0 || height <= 0 || width as u64 * height as u64 > 40_000_000 {
+                return Err("notes.image.invalid".into());
+            }
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = 40;
+            info.bmiHeader.biWidth = width;
+            info.bmiHeader.biHeight = -height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut pixels = vec![0u8; width as usize * height as usize * 4];
+            let dc = GetDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return Err("notes.image.invalid".into());
+            }
+            let lines = GetDIBits(
+                dc,
+                handle,
+                0,
+                height as u32,
+                pixels.as_mut_ptr() as *mut _,
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            ReleaseDC(std::ptr::null_mut(), dc);
+            if lines != height {
+                return Err("notes.image.invalid".into());
+            }
+            let mut dib = Vec::with_capacity(40 + pixels.len());
+            dib.extend_from_slice(std::slice::from_raw_parts(
+                &info.bmiHeader as *const _ as *const u8,
+                40,
+            ));
+            dib.extend(pixels);
+            return turbodbn_services::note_images::dib_to_bmp(&dib).map(Some);
+        }
+        Ok(None)
+    }
+}
+#[cfg(not(windows))]
+fn clipboard_screenshot() -> Result<Option<Vec<u8>>, String> {
+    Ok(None)
+}
 impl CellView {
+    pub(super) fn paste_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.editing
+            || self.batch_locked
+            || !matches!(
+                self.cell.content,
+                turbodbn_core::CellContent::Markdown { .. }
+            )
+        {
+            return false;
+        }
+        let files = clipboard_image_files();
+        let screenshot = match clipboard_screenshot() {
+            Ok(image) => image,
+            Err(error) => {
+                crate::feedback::error(crate::locale::message(cx, &error), cx);
+                return true;
+            }
+        };
+        let clipboard = cx.read_from_clipboard();
+        let text = clipboard.as_ref().and_then(|c| c.text());
+        if files.is_empty()
+            && screenshot.is_none()
+            && let Some(text) = text.as_ref()
+            && !text.is_empty()
+        {
+            if let Some(markdown) = excel_markdown(text, t(cx, "dbwork.column.name").as_ref()) {
+                self.editor.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, &markdown, window, cx)
+                });
+                return true;
+            }
+            return false;
+        }
+        let image = screenshot.or_else(|| {
+            clipboard.as_ref().and_then(|c| {
+                c.entries().iter().find_map(|e| {
+                    if let gpui::ClipboardEntry::Image(image) = e {
+                        Some(image.bytes.clone())
+                    } else {
+                        None
+                    }
+                })
+            })
+        });
+        if files.is_empty() && image.is_none() {
+            return false;
+        }
+        let editor = self.editor.clone();
+        let before = editor.read(cx).value();
+        let range = editor.update(cx, |input, cx| {
+            input
+                .selected_text_range(false, window, cx)
+                .map(|s| s.range)
+        });
+        let path = self.note_path.clone();
+        let id = self.cell.id;
+        let work = cx.background_executor().spawn(async move {
+            let mut payloads = vec![];
+            if !files.is_empty() {
+                if files.len() > 16 {
+                    return Err("notes.image.invalid".to_string());
+                }
+                for file in files {
+                    let size = std::fs::metadata(&file)
+                        .map_err(|_| "notes.image.failed")?
+                        .len();
+                    if size > turbodbn_services::note_images::MAX_IMAGE_BYTES as u64 {
+                        return Err("notes.image.invalid".into());
+                    }
+                    payloads.push(std::fs::read(file).map_err(|_| "notes.image.failed")?);
+                }
+            } else if let Some(bytes) = image {
+                payloads.push(bytes);
+            }
+            let mut references = vec![];
+            for bytes in payloads {
+                let png = turbodbn_services::note_images::normalize_image(&bytes)?;
+                references.push(turbodbn_services::note_images::store_png(&path, id, &png)?);
+            }
+            Ok::<_, String>(references)
+        });
+        cx.spawn_in(window, async move |owner, cx| {
+            let result = work.await;
+            let _ = owner.update_in(cx, |this, window, cx| match result {
+                Ok(references) => {
+                    if editor.read(cx).value() != before || !this.editing {
+                        crate::feedback::error(t(cx, "notes.image.changed"), cx);
+                        return;
+                    }
+                    let markdown = references
+                        .iter()
+                        .map(|p| format!("![{}]({p})", t(cx, "notes.image.title")))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    editor.update(cx, |input, cx| {
+                        input.replace_text_in_range(range, &markdown, window, cx)
+                    });
+                }
+                Err(error) => crate::feedback::error(crate::locale::message(cx, &error), cx),
+            });
+        })
+        .detach();
+        true
+    }
+
     pub(super) fn markdown_format(
         &mut self,
         format: Format,
@@ -452,7 +756,20 @@ impl CellView {
                     })),
             );
         }
-        bar
+        bar.child(
+            Button::new("md-paste-image")
+                .ghost()
+                .small()
+                .icon(Icon::default().path("icons/md-image.svg"))
+                .tooltip(t(cx, "notes.image.paste"))
+                .disabled(self.batch_locked)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.editor.update(cx, |input, cx| input.focus(window, cx));
+                    if !this.paste_image(window, cx) {
+                        crate::feedback::error(t(cx, "notes.image.clipboard_empty"), cx);
+                    }
+                })),
+        )
     }
 }
 #[cfg(test)]
@@ -550,5 +867,19 @@ mod tests {
             &edit.text[edit.caret..edit.caret + edit.select_ascii],
             "https://example.com"
         );
+    }
+}
+
+#[cfg(test)]
+mod excel_paste_tests {
+    #[test]
+    fn tsv_preserves_first_row_empty_cells_and_markdown_escaping() {
+        let source = "a\t\"b\nc\"\t\r\nx|y\t<z>\tlast\r\n";
+        let result = super::excel_markdown(source, "列").unwrap();
+        assert!(result.starts_with("| 列 1 | 列 2 | 列 3 |"));
+        assert!(result.contains("| a | b<br>c |  |"));
+        assert!(result.contains("x\\|y"));
+        assert!(result.contains("&lt;z&gt;"));
+        assert!(super::excel_markdown("normal, text", "列").is_none());
     }
 }

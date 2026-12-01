@@ -404,6 +404,7 @@ fn publish(
     Ok(())
 }
 pub fn copy_resources(from: &Path, to: &Path, note: &turbodbn_core::Note) -> Result<(), String> {
+    crate::note_images::copy_resources(from, to, note)?;
     if from.parent() == to.parent() {
         return Ok(());
     }

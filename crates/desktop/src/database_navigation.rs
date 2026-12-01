@@ -851,15 +851,23 @@ impl DatabaseView {
         if layout == crate::preferences::SidebarLayout::Tree {
             return self.render_merged_navigation(window, cx);
         }
-        let search = self.search.read(cx).value().trim().to_lowercase();
+        self.tree_filter_update(cx);
+        let search = self.tree_connection_query(cx);
         let mut sections = Vec::new();
         for name in self.ordered_groups() {
-            let members = self
+            let members: Vec<_> = self
                 .profiles
                 .iter()
-                .filter(|p| self.group_key(p) == name)
+                .filter(|p| {
+                    self.group_key(p) == name
+                        && self.connection_matches(p, &search)
+                        && self.global_connection_visible(p.id, cx)
+                })
                 .cloned()
                 .collect();
+            if members.is_empty() {
+                continue;
+            }
             sections.push(self.connection_section(
                 &name,
                 name.clone(),
@@ -894,7 +902,7 @@ impl DatabaseView {
                         cx.notify();
                     })),
             )
-            .child(Input::new(&self.search).cleanable(true))
+            .child(self.tree_search_control(cx))
             .child(
                 div()
                     .id("connection-sections")
@@ -962,7 +970,9 @@ impl DatabaseView {
         } else {
             key.to_string()
         };
-        let collapsed = self.navigation.collapsed.contains(&stored_key) && search.is_empty();
+        let collapsed = self.navigation.collapsed.contains(&stored_key)
+            && search.is_empty()
+            && self.tree_object_query(cx).is_empty();
         let toggle = stored_key;
         let drag = key.to_string();
         let target = key.to_string();
@@ -1084,6 +1094,9 @@ impl DatabaseView {
         block.into_any_element()
     }
     pub(super) fn connection_matches(&self, p: &Profile, search: &str) -> bool {
+        if search.trim().is_empty() {
+            return true;
+        }
         let names = format!(
             "{} {} {} {} {} {} {} {} {}",
             p.name,

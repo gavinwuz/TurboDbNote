@@ -158,6 +158,14 @@ impl DatabaseView {
                     .icon(crate::assets::refresh_icon())
                     .tooltip(t(cx, "database.cache.refresh_databases"))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this
+                            .note_profile(id)
+                            .is_some_and(|p| p.kind == DatabaseKind::Redis)
+                        {
+                            this.tree.redis_stats.remove(&id);
+                            this.load_redis_stats(id, cx);
+                            return;
+                        }
                         this.request_operation(
                             id,
                             turbodbn_services::database::OperationKind::Databases,
@@ -185,6 +193,39 @@ impl DatabaseView {
             SharedString::from(menu_scope.key("databases-menu")),
             row,
             move |mut menu, _, cx| {
+                if owner.upgrade().is_some_and(|owner| {
+                    owner
+                        .read(cx)
+                        .note_profile(id)
+                        .is_some_and(|profile| profile.kind == DatabaseKind::Redis)
+                }) {
+                    let checked = owner
+                        .upgrade()
+                        .is_some_and(|owner| !owner.read(cx).tree.redis_show_empty.contains(&id));
+                    let toggle = owner.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t(cx, "redis.stats.hide_empty"))
+                            .checked(checked)
+                            .on_click(move |_, _, cx| {
+                                let _ = toggle.update(cx, |this, cx| {
+                                    if !this.tree.redis_show_empty.remove(&id) {
+                                        this.tree.redis_show_empty.insert(id);
+                                    }
+                                    this.tree.revision += 1;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                    let refresh = owner.clone();
+                    return menu.item(PopupMenuItem::new(t(cx, "dbwork.refresh")).on_click(
+                        move |_, _, cx| {
+                            let _ = refresh.update(cx, |this, cx| {
+                                this.tree.redis_stats.remove(&id);
+                                this.load_redis_stats(id, cx);
+                            });
+                        },
+                    ));
+                }
                 for (label, action) in [
                     ("dbwork.database.new", "create"),
                     ("database.rule.title", "filter"),

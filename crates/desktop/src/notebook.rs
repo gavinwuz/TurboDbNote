@@ -40,6 +40,7 @@ pub enum NoteEvent {
     Ready,
 }
 pub struct NoteView {
+    detached_windows: usize,
     _lifetime: crate::lifecycle::Guard,
     query_filter: Option<Entity<crate::table_view::TableView>>,
     query_filter_subscription: Option<Subscription>,
@@ -592,6 +593,7 @@ impl NoteView {
         let cells = std::mem::take(&mut loaded.note.cells);
         let mut this = Self {
             _lifetime: crate::lifecycle::Guard::new(crate::lifecycle::Kind::NoteView),
+            detached_windows: 0,
             key: format!("note-{}", loaded.note.id),
             path,
             draft,
@@ -875,8 +877,16 @@ impl NoteView {
     pub fn dirty(&self) -> bool {
         self.revision != self.saved_revision
     }
+    pub(crate) fn mark_detached(&mut self, detached: bool, cx: &mut Context<Self>) {
+        self.detached_windows = if detached {
+            self.detached_windows.saturating_add(1)
+        } else {
+            self.detached_windows.saturating_sub(1)
+        };
+        cx.notify();
+    }
     pub(crate) fn begin_delete(&mut self, cx: &mut Context<Self>) -> Option<[u8; 32]> {
-        if self.deleting || self.pending() || self.running(cx) {
+        if self.detached_windows > 0 || self.deleting || self.pending() || self.running(cx) {
             return None;
         }
         self.deleting = true;
@@ -887,6 +897,12 @@ impl NoteView {
     pub(crate) fn cancel_delete(&mut self, cx: &mut Context<Self>) {
         self.deleting = false;
         cx.notify();
+    }
+    pub(crate) fn transfer_busy(&self, cx: &App) -> bool {
+        self.saving
+            || self.picking
+            || self.batch.is_some()
+            || self.cells.iter().any(|cell| cell.read(cx).working(cx))
     }
     pub fn pending(&self) -> bool {
         self.dirty() || self.saving || self.picking
