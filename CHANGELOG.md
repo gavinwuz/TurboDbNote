@@ -4,6 +4,8 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-01
+
 - Unify Redis logical-database navigation in both sidebar layouts, hide confirmed empty databases by default, and isolate each database's keys, filter and SCAN cursor. Sort colon-separated folders before leaf keys, retain full-key tooltips, and load more on scroll with bounded caches.
 - Share typed Redis Key creation with optional TTL shortcuts across the tree and value pages. Route hash/zset double-click, F2 and context editing to field/member-aware operations; preserve TTL, reject stale writes and avoid accidental string creation. Directory deletion freezes a bounded SCAN list and requires confirmation before batched UNLINK; no automatic retry or rollback.
 - Add resizable Markdown editor/preview panes with independent preview overflow scrolling, Excel selection-to-Markdown tables, image-file paste and Windows screenshot clipboard support including DIB/PNG paths. Keep images in relative, bounded note assets with view/copy and save-as/archive attachment copying.
