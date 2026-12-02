@@ -206,12 +206,20 @@ impl DatabaseView {
             feedback::error(crate::locale::t(cx, "transfer.unsupported"), cx);
             return;
         }
-        let choices = self
+        let mut choices = self
             .profiles
             .iter()
             .filter(|p| p.kind == profile.kind)
             .filter_map(|p| self.saved_connection(p.id, cx).ok())
             .collect::<Vec<_>>();
+        if mode == Mode::Export {
+            let directory = transfer::mysql_export_client_directory()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            for choice in &mut choices {
+                choice.profile.export_client_directory = directory.clone();
+            }
+        }
         let current = choices.iter().position(|p| p.profile.id == id).unwrap_or(0);
         let owner = cx.entity().downgrade();
         let view =
@@ -329,6 +337,61 @@ impl DatabaseView {
     }
 }
 impl TransferView {
+    fn export_error(&self, error: &str, stage: &str, cx: &mut Context<Self>) {
+        let code = crate::operation_log::failure_class(error);
+        let detail = format!(
+            "Task: {}\nApp: {}\nStage: {}\nElapsed ms: {}\nCategory: {:?}\nDiagnostic: {}",
+            self.log_id,
+            env!("CARGO_PKG_VERSION"),
+            stage,
+            self.log_started.elapsed().as_millis(),
+            code,
+            if error.starts_with("export.") {
+                error
+            } else {
+                "transfer.failed"
+            }
+        );
+        feedback::action_error(
+            crate::locale::message(
+                cx,
+                if error.starts_with("export.builtin.failed") {
+                    "export.builtin.failed"
+                } else {
+                    error
+                },
+            ),
+            crate::locale::t(cx, "export.error.details"),
+            move |window, cx| {
+                let text = detail.clone();
+                window.open_dialog(cx, move |dialog, _, cx| {
+                    let text = text.clone();
+                    dialog
+                        .title(crate::locale::t(cx, "export.error.details"))
+                        .child(text.clone())
+                        .footer(move |_, _, _, cx| {
+                            let text = text.clone();
+                            vec![
+                                feedback::actions()
+                                    .child(feedback::close_button(cx))
+                                    .child(
+                                        gpui_component::button::Button::new("copy-export-error")
+                                            .label(crate::locale::t(cx, "feedback.copy"))
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    text.clone(),
+                                                ))
+                                            }),
+                                    )
+                                    .into_any_element(),
+                            ]
+                        })
+                });
+            },
+            cx,
+        );
+    }
+
     fn new(
         mode: Mode,
         choices: Vec<Connection>,
@@ -552,7 +615,7 @@ impl TransferView {
                     Err(error) => {
                         this.catalog_error = true;
                         this.write_log(crate::operation_log::Phase::Failed, Some(&error), cx);
-                        feedback::error(error, cx);
+                        this.export_error(&error, "catalog", cx);
                     }
                 }
                 cx.notify();
@@ -1165,7 +1228,7 @@ impl TransferView {
                     Ok(_) => {}
                     Err(error) => {
                         this.write_log(crate::operation_log::Phase::Failed, Some(&error), cx);
-                        feedback::error(error, cx);
+                        this.export_error(&error, "preflight", cx);
                     }
                 }
                 cx.notify();
@@ -1518,7 +1581,7 @@ impl TransferView {
                                 this.running = false;
                                 this.preview_file = None;
                                 if let Err(error) = &result {
-                                    feedback::error(error.clone(), cx);
+                                    this.export_error(error, "transfer", cx);
                                 } else {
                                     feedback::success(crate::locale::t(cx, "transfer.done"), cx);
                                 }
@@ -1690,6 +1753,60 @@ impl TransferView {
                             .to_string(),
                             Err(_) => crate::locale::t(cx, "transfer.failed").to_string(),
                         }),
+                )
+            })
+            .when(self.result.as_ref().is_some_and(Result::is_err), |row| {
+                row.child(
+                    Button::new("transfer-error-details")
+                        .icon(IconName::Info)
+                        .label(crate::locale::t(cx, "export.error.details"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let error = this
+                                .result
+                                .as_ref()
+                                .and_then(|r| r.as_ref().err())
+                                .map(|e| e.as_str())
+                                .unwrap_or("transfer.failed");
+                            let text = format!(
+                                "Task: {}\nApp: {}\nElapsed ms: {}\nDiagnostic: {}",
+                                this.log_id,
+                                env!("CARGO_PKG_VERSION"),
+                                this.log_started.elapsed().as_millis(),
+                                if error.starts_with("export.") {
+                                    error.to_string()
+                                } else {
+                                    format!("{:?}", crate::operation_log::failure_class(error))
+                                }
+                            );
+                            window.open_dialog(cx, move |dialog, _, cx| {
+                                let text = text.clone();
+                                dialog
+                                    .title(crate::locale::t(cx, "export.error.details"))
+                                    .child(text.clone())
+                                    .footer(move |_, _, _, cx| {
+                                        let text = text.clone();
+                                        vec![
+                                            feedback::actions()
+                                                .child(feedback::close_button(cx))
+                                                .child(
+                                                    Button::new("copy-transfer-detail")
+                                                        .label(crate::locale::t(
+                                                            cx,
+                                                            "feedback.copy",
+                                                        ))
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    text.clone(),
+                                                                ),
+                                                            )
+                                                        }),
+                                                )
+                                                .into_any_element(),
+                                        ]
+                                    })
+                            });
+                        })),
                 )
             })
     }
@@ -1866,6 +1983,21 @@ impl Render for TransferView {
             left = left.child(self.file_field(locked, cx));
         } else {
             left = left.child(self.connection_picker(true, cx));
+            if self.mode == Mode::Export && kind == DatabaseKind::MySql && !legacy {
+                left = left.child(crate::locale::t(
+                    cx,
+                    if !self.choices[self.source]
+                        .profile
+                        .export_client_directory
+                        .is_empty()
+                    {
+                        "export.client.external_mode"
+                    } else {
+                        "export.client.internal_mode"
+                    },
+                ));
+            }
+
             if self.mode == Mode::Copy || sqlite {
                 left = left.child(crate::locale::tr(
                     cx,

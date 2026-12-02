@@ -37,7 +37,14 @@ impl DriverManager {
                     .then_some(local)
             });
         Self {
-            components: cx.new(crate::driver_components::DriverComponents::new),
+            components: {
+                let owner = cx.entity().downgrade();
+                cx.new(|cx| {
+                    let mut components = crate::driver_components::DriverComponents::new(cx);
+                    components.legacy_owner = Some(owner);
+                    components
+                })
+            },
             helper_available: std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(|p| p.join("turbodbnote-mysql-legacy.exe")))

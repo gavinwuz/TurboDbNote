@@ -6,7 +6,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, IconName, Sizable, StyledExt,
+    ActiveTheme, Disableable, IconName, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
     switch::Switch,
@@ -26,8 +26,13 @@ use turbodbn_services::{DatabaseKind, driver_catalog, driver_packages as package
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Policy {
     disabled: Option<Vec<String>>,
+    #[serde(default)]
+    mysql_clients: Vec<(PathBuf, String)>,
+    #[serde(default)]
+    mysql_default: Option<PathBuf>,
 }
 pub struct DriverComponents {
+    pub(crate) legacy_owner: Option<WeakEntity<crate::drivers::DriverManager>>,
     pub output: Option<Entity<AiLog>>,
     root: PathBuf,
     policy_file: PathBuf,
@@ -48,6 +53,84 @@ pub struct DriverComponents {
     epoch: u64,
 }
 impl DriverComponents {
+    fn save_mysql_clients(&mut self, cx: &mut Context<Self>) {
+        if !self.writable {
+            feedback::error(t(cx, "export.client.readonly"), cx);
+            return;
+        }
+        self.save_task = None;
+        if let Err(error) = crate::app_store::save(
+            &self.policy_file.with_file_name("connections.db"),
+            "driver-components",
+            &self.policy,
+            16384,
+        ) {
+            feedback::error(error, cx);
+            return;
+        }
+        turbodbn_services::database::transfer::configure_mysql_export_client(
+            self.policy.mysql_default.clone(),
+        );
+        cx.notify();
+    }
+    fn add_mysql_client(&mut self, cx: &mut Context<Self>) {
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(t(cx, "export.client.choose")),
+        });
+        cx.spawn(async move |owner, cx| {
+            if let Ok(Ok(Some(paths))) = selection.await
+                && let Some(path) = paths.first().cloned()
+            {
+                let selected = path.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        turbodbn_services::database::transfer::validate_mysql_export_client(
+                            &selected,
+                        )
+                    })
+                    .await;
+                let _ = owner.update(cx, |this, cx| match result {
+                    Ok(version) => {
+                        if !this.policy.mysql_clients.iter().any(|(p, _)| p == &path)
+                            && this.policy.mysql_clients.len() < 8
+                        {
+                            this.policy.mysql_clients.push((path.clone(), version));
+                        }
+                        this.policy.mysql_default = Some(path);
+                        this.save_mysql_clients(cx);
+                    }
+                    Err(error) => {
+                        let details = error.clone();
+                        feedback::action_error(
+                            crate::locale::message(cx, &error),
+                            t(cx, "export.error.details"),
+                            move |_, cx| {
+                                feedback::details(
+                                    feedback::DetailRequest {
+                                        inspector: true,
+                                        refresh: false,
+                                        title: "MySQL export client".into(),
+                                        entries: vec![(
+                                            "App".into(),
+                                            env!("CARGO_PKG_VERSION").into(),
+                                        )],
+                                        text: details.clone(),
+                                    },
+                                    cx,
+                                )
+                            },
+                            cx,
+                        );
+                    }
+                });
+            }
+        })
+        .detach();
+    }
     pub fn new(cx: &mut Context<Self>) -> Self {
         let file = Preferences::path()
             .unwrap_or_else(|_| PathBuf::from("connections.db"))
@@ -77,8 +160,12 @@ impl DriverComponents {
                     .collect(),
             );
         }
+        turbodbn_services::database::transfer::configure_mysql_export_client(
+            policy.mysql_default.clone(),
+        );
         packages::configure(root.clone(), policy.disabled.as_deref().unwrap_or_default());
         let mut view = Self {
+            legacy_owner: None,
             output: None,
             root,
             policy_file: file,
@@ -468,6 +555,33 @@ impl DriverComponents {
                 } {
                     detail_row=detail_row.child(Button::new(SharedString::from(format!("component-prerequisite-{id}"))).ghost().small().icon(IconName::ExternalLink)
                         .label(t(cx,"components.prerequisites")).on_click(move |_,_,cx|cx.open_url(url)));
+                }
+                if id == "mysql" {
+                    let legacy = self.legacy_owner.clone();
+                    detail_row=detail_row.child(t(cx,"export.client.connection"));
+                    detail_row=detail_row.child(Button::new("mysql-legacy-details").small().icon(IconName::Settings2).label(t(cx,"settings2.legacy_driver"))
+                        .on_click(move |_,window,cx| {
+                            if let Some(drivers)=legacy.as_ref().and_then(|owner|owner.upgrade()) {
+                                window.open_dialog(cx,move |dialog,_,cx|dialog.title(t(cx,"settings2.legacy_driver")).w(px(680.)).child(drivers.clone()).footer(|_,_,_,cx| vec![feedback::actions().child(feedback::close_button(cx)).into_any_element()]));
+                            }
+                        }));
+
+                    detail_row=detail_row.child(t(cx,"export.client.title")).child(t(cx,"export.client.hint"))
+                        .child(Button::new("mysql-client-add").small().icon(IconName::FolderOpen).label(t(cx,"export.client.choose")).on_click(cx.listener(|this,_,_,cx|this.add_mysql_client(cx))))
+                        .child(Button::new("mysql-client-builtin").small().label(t(cx,"export.client.builtin")).on_click(cx.listener(|this,_,_,cx|{this.policy.mysql_default=None;this.save_mysql_clients(cx);})))
+                        .child(Button::new("mysql-client-download").small().icon(IconName::ArrowDown).label(t(cx,"export.client.download")).dropdown_menu(|menu,_,_| {
+                            menu.item(PopupMenuItem::new("MySQL 8.0").on_click(|_,_,cx|cx.open_url("https://dev.mysql.com/downloads/mysql/8.0.html")))
+                                .item(PopupMenuItem::new("MySQL 8.4 LTS").on_click(|_,_,cx|cx.open_url("https://dev.mysql.com/downloads/mysql/8.4.html")))
+                        }));
+                    for (index,(path,version)) in self.policy.mysql_clients.iter().enumerate() {
+                        let selected=path.clone(); let remove=path.clone();
+                        detail_row=detail_row.child(div().h_flex().gap_2()
+                            .child(Button::new(SharedString::from(format!("mysql-client-{index}"))).small().label(version.clone()).tooltip(path.display().to_string())
+                                .on_click(cx.listener(move |this,_,_,cx|{this.policy.mysql_default=Some(selected.clone());this.save_mysql_clients(cx);})))
+                            .child(Button::new(SharedString::from(format!("mysql-client-remove-{index}"))).small().icon(IconName::Close).tooltip(t(cx,"export.client.remove"))
+                                .on_click(cx.listener(move |this,_,_,cx|{this.policy.mysql_clients.retain(|(p,_)|p!=&remove);if this.policy.mysql_default.as_ref()==Some(&remove){this.policy.mysql_default=None;}this.save_mysql_clients(cx);}))) );
+                    }
+                    detail_row=detail_row.child(self.policy.mysql_default.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||t(cx,"export.client.builtin").to_string()));
                 }
                 if id == "db2" {
                     detail_row = detail_row.child(Button::new("db2-offline-client").ghost().small().icon(IconName::FolderOpen)

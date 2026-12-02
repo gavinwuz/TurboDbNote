@@ -714,7 +714,7 @@ impl Workspace {
         );
         let startup_updates = updates.clone();
         cx.defer_in(window, move |_, window, cx| {
-            startup_updates.update(cx, |updates, cx| updates.check(true, window, cx))
+            startup_updates.update(cx, |updates, cx| updates.start(window, cx))
         });
         Self {
             detached: Default::default(),

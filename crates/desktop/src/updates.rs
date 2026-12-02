@@ -42,7 +42,7 @@ impl Preferences {
     }
     fn due(&self, now: i64) -> bool {
         self.last_check
-            .is_none_or(|last| now < last || now.saturating_sub(last) >= 86400)
+            .is_none_or(|last| now < last || now.saturating_sub(last) >= 14400)
     }
 }
 #[derive(Clone)]
@@ -61,6 +61,7 @@ pub struct UpdateView {
     cancel: Arc<AtomicBool>,
     task: Option<Task<()>>,
     preference_save: Option<Task<()>>,
+    polling: Option<Task<()>>,
     output: Option<Entity<crate::chat::AiLog>>,
 }
 impl EventEmitter<Install> for UpdateView {}
@@ -80,8 +81,28 @@ impl UpdateView {
             cancel: Arc::new(AtomicBool::new(false)),
             task: None,
             preference_save: None,
+            polling: None,
             output,
         }
+    }
+    pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.check(true, window, cx);
+        if self.polling.is_some() {
+            return;
+        }
+        self.polling = Some(cx.spawn_in(window, async move |owner, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1800))
+                    .await;
+                if owner
+                    .update_in(cx, |this, window, cx| this.check(true, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
     }
     pub fn open(&self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity();
@@ -601,7 +622,14 @@ impl Render for UpdateView {
                                     Button::new("install-update")
                                         .primary()
                                         .icon(IconName::ArrowDown)
-                                        .label(t(cx, "updates.action.install"))
+                                        .label(t(
+                                            cx,
+                                            if self.restart {
+                                                "updates.action.install_restart"
+                                            } else {
+                                                "updates.action.install"
+                                            },
+                                        ))
                                         .disabled(busy)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             window.close_dialog(cx);
@@ -754,7 +782,8 @@ mod tests {
             skipped: Some("v0.2.0".into()),
         };
         assert!(!prefs.due(100001));
-        assert!(prefs.due(186400));
+        assert!(!prefs.due(114399));
+        assert!(prefs.due(114400));
         assert!(prefs.due(99999));
         assert!(Preferences::default().due(100000));
     }

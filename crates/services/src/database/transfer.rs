@@ -4,6 +4,8 @@ mod clickhouse;
 mod diagnostic;
 #[path = "export_text.rs"]
 mod export_text;
+#[path = "mysql_export.rs"]
+mod mysql_builtin;
 #[path = "transfer_options.rs"]
 mod options;
 #[path = "pg_sql_guard.rs"]
@@ -147,6 +149,9 @@ pub fn preflight(
     new_database: &str,
     c: &Control,
 ) -> Result<String, String> {
+    if mode == Mode::Export && builtin_mysql(source) {
+        return mysql_builtin::preflight(source, c);
+    }
     if source.profile.kind == DatabaseKind::ClickHouse {
         return clickhouse::preflight(source, target, mode, new_database, c);
     }
@@ -381,6 +386,15 @@ impl Job {
                     Path::new(&self.source.profile.sqlite_path),
                     staged.path(),
                     false,
+                    &control,
+                    tx,
+                )?;
+            } else if builtin_mysql(&self.source) {
+                mysql_builtin::export(
+                    &self.source,
+                    staged.path(),
+                    self.contents,
+                    &self.options,
                     &control,
                     tx,
                 )?;
@@ -883,6 +897,48 @@ fn sqlite_import(
     c.check()
 }
 
+static EXPORT_CLIENT: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+pub fn configure_mysql_export_client(path: Option<PathBuf>) {
+    *EXPORT_CLIENT.write().unwrap() = path;
+}
+pub fn mysql_export_client_directory() -> Option<PathBuf> {
+    EXPORT_CLIENT.read().unwrap().clone()
+}
+fn builtin_mysql(source: &Endpoint) -> bool {
+    source.profile.kind == DatabaseKind::MySql
+        && !crate::mysql::uses_legacy(&source.profile)
+        && source.profile.export_client_directory.is_empty()
+}
+pub fn validate_mysql_export_client(directory: &Path) -> Result<String, String> {
+    let mut versions = Vec::new();
+    for name in ["mysql", "mysqldump"] {
+        let path = client_in(directory, name).ok_or("export.client.missing")?;
+        let output = command(&path)
+            .args(["--no-defaults", "--version"])
+            .output()
+            .map_err(|_| "export.client.start")?;
+        let version = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || !modern_mysql_tool(&version) {
+            return Err("export.client.version".into());
+        }
+        let numbers = version
+            .split_whitespace()
+            .find(|v| v.starts_with("8.") || v.starts_with("9."))
+            .unwrap_or("unknown");
+        versions.push(format!("{name}: {numbers}"));
+    }
+    Ok(versions.join(" · "))
+}
+fn client_in(directory: &Path, name: &str) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.into()
+    };
+    [directory.join(&name), directory.join("bin").join(name)]
+        .into_iter()
+        .find(|p| p.is_file())
+}
 fn modern_mysql_tool(version: &str) -> bool {
     let text = version.to_ascii_lowercase();
     (text.contains("mysql") || text.contains("mysqldump"))
@@ -900,6 +956,14 @@ fn modern_tools_do_not_select_legacy_or_other_family_clients() {
     assert!(!modern_mysql_tool("mysql Ver 15.1 Distrib 10.11-MariaDB"));
 }
 fn tool(p: &Profile, name: &str) -> Result<PathBuf, String> {
+    if p.kind == DatabaseKind::MySql
+        && !crate::mysql::uses_legacy(p)
+        && !p.export_client_directory.is_empty()
+    {
+        let directory = PathBuf::from(&p.export_client_directory);
+        validate_mysql_export_client(&directory)?;
+        return client_in(&directory, name).ok_or_else(|| "export.client.missing".into());
+    }
     let mut dirs = Vec::new();
     if let Some(parent) = Path::new(&p.legacy_library).parent() {
         dirs.push(parent.to_path_buf());
@@ -1543,6 +1607,9 @@ pub fn read_permissions(
     control: &Control,
 ) -> ReadPermissions {
     let result = ReadPermissions::default();
+    if builtin_mysql(endpoint) {
+        return result;
+    }
     if endpoint.profile.kind != DatabaseKind::MySql || crate::mysql::uses_legacy(&endpoint.profile)
     {
         return result;

@@ -260,28 +260,9 @@ impl Render for SettingsView {
                     }),
             );
             let content = if self.database_tab == 2 {
-                let list = div().child(self.drivers.read(cx).components.clone());
-                list.child(
-                    Button::new("legacy-driver-settings")
-                        .icon(IconName::Settings2)
-                        .label(t(cx, "settings2.legacy_driver"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let drivers = this.drivers.clone();
-                            window.open_dialog(cx, move |dialog, _, cx| {
-                                dialog
-                                    .title(t(cx, "settings2.legacy_driver"))
-                                    .w(px(680.))
-                                    .child(drivers.clone())
-                                    .footer(|_, _, _, cx| {
-                                        vec![
-                                            crate::feedback::footer_actions()
-                                                .child(crate::feedback::close_button(cx)),
-                                        ]
-                                    })
-                            });
-                        })),
-                )
-                .into_any_element()
+                div()
+                    .child(self.drivers.read(cx).components.clone())
+                    .into_any_element()
             } else {
                 self.configuration.clone().into_any_element()
             };

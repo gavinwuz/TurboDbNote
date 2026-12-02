@@ -12,7 +12,7 @@ The single-pane database tree persists target-scoped directory snapshots in conn
 
 A native SQL Notebook and database workbench built with Rust and GPUI. Write SQL, Markdown and task notes alongside database browsing and AI chat.
 
-**Version 0.1.10 · Windows and Linux x64**
+**Version 0.1.13 · Windows and Linux x64**
 
 [Download](https://github.com/gavinwuz/TurboDbNote/releases) · [Changelog](CHANGELOG.md) · [Release workflow](docs/releasing.md)
 
@@ -51,7 +51,7 @@ MySQL database detection reads binary-flagged UTF-8 metadata without treating en
 
 Notes are saved as standalone `.note` files. Settings, navigation and connection metadata use `connections.db`. Windows portable data lives beside the executable under `data`; Linux uses the per-user configuration directory. Windows passwords use current-user DPAPI encryption; Linux passwords stay in session memory and must be re-entered after restart. Do not copy Windows encrypted credentials expecting them to work under a different user or on Linux.
 
-Windows tray hosting, integrated SQL Server authentication and the bundled legacy MySQL DLL are Windows-only. Redis cluster browsing covers the connected node. Reminders work while the application is running and the note is open. Stable releases are checked in the background at startup, at most once per 24 hours; Help → Check for updates always checks immediately. New versions offer release notes, skip/later actions and an explicit in-app download with progress, cancellation and SHA256 verification. Windows installer builds can save pending Notes/settings and exit before launching the verified installer; resolve connection drafts and staged edits or running database/Note operations first. Portable Windows and Linux packages are downloaded for manual replacement. Check/download events appear in Output. SHA256 checks integrity, not an independent release signature; installation is never automatic.
+Windows tray hosting, integrated SQL Server authentication and the bundled legacy MySQL DLL are Windows-only. Redis cluster browsing covers the connected node. Reminders work while the application is running and the note is open. Stable releases are checked in the background at startup, at most once per 4 hours, with a 30-minute in-process scheduler; Help → Check for updates always checks immediately. New versions offer release notes, skip/later actions and an explicit in-app download with progress, cancellation and SHA256 verification. Windows installer builds can save pending Notes/settings and exit before launching the verified installer; resolve connection drafts and staged edits or running database/Note operations first. Portable Windows and Linux packages are downloaded for manual replacement. Check/download events appear in Output. SHA256 checks integrity, not an independent release signature; installation is never automatic.
 
 ## Develop
 
@@ -216,3 +216,7 @@ SQL attachments can open native whole-file import from their More menu; the impo
 Split and merged sidebars share the top-level connection/object/program filter. Object searches use connected cached database scopes without implicitly connecting servers; database-name filters remain on-demand tree controls. Idle Note, relational table-data and ER/card tabs can move to a separate window through their context menu; closing that window returns the original tab without duplicating state or disconnecting its session. Direct drag-out and detached-window geometry restoration are not implemented.
 
 Markdown cells accept PNG screenshot paste, saving local content-addressed attachments under `turbodbnote-assets` beside the Note. Reading-area context menus expose view/copy actions; save-as and archive copy referenced attachments. Clipboard screenshots are limited to 16 MiB and 40 megapixels. Images are not uploaded.
+
+Windows in-app updates require explicit confirmation, retain the installation directory and show installation progress without setup pages; restart is enabled by default. First-time installation retains the wizard.
+
+MySQL driver details can manage external mysql/mysqldump directories independently from the query driver. Without an explicit export client, modern MySQL SQL-file exports use the internal ordinary-table/InnoDB snapshot path. Unsupported objects and engines require an external client; official-version downloads are manual links, not a verified managed installer.

@@ -215,10 +215,12 @@ fn work(
         return Err("updates.status.cancelled".into());
     }
     let _ = sender.send(Status::Installing);
-    // Inno owns real installation progress and cancellation; never silently install.
+    // Explicitly authorized app updates show progress without repeating the setup wizard.
     let target = request.application.parent().ok_or("updates.error.target")?;
     let status = Command::new(&path)
         .arg("/SP-")
+        .arg("/SILENT")
+        .arg("/SUPPRESSMSGBOXES")
         .arg("/NORESTART")
         .arg("/TURBODBNUPDATE=1")
         .arg(format!("/DIR={}", target.display()))

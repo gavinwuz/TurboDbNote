@@ -108,6 +108,10 @@ impl Workspace {
     }
 
     pub(super) fn detach_tab(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let drag_position = cx.try_global::<crate::tabs::DragOutPosition>().map(|p| p.0);
+        if drag_position.is_some() {
+            cx.remove_global::<crate::tabs::DragOutPosition>();
+        }
         if crate::tabs::is_fixed(&name) || !self.center_order.contains(&name) {
             return;
         }
@@ -144,7 +148,14 @@ impl Workspace {
         let return_name = name.clone();
         let return_owner = owner.clone();
         let key = name.clone();
-        let bounds = Bounds::centered(None, size(px(1000.), px(720.)), cx);
+        let bounds = if let Some(position) = drag_position {
+            Bounds {
+                origin: position - point(px(20.), px(20.)),
+                size: size(px(1000.), px(720.)),
+            }
+        } else {
+            Bounds::centered(None, size(px(1000.), px(720.)), cx)
+        };
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

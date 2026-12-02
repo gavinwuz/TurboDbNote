@@ -165,7 +165,7 @@ pub fn preview_grid(endpoint: &Endpoint, table: Option<&str>) -> Result<Preview,
         preview.objects = objects;
         return Ok(preview);
     }
-    if crate::mysql::uses_legacy(&endpoint.profile) {
+    if endpoint.profile.kind == DatabaseKind::MySql {
         use crate::database::{
             OperationKind, OperationResult,
             workbench::{Action, Reply, Request},

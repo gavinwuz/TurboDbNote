@@ -78,6 +78,7 @@ pub struct TabPanel {
     pub(crate) closable: bool,
 
     tab_bar_scroll_handle: ScrollHandle,
+    tab_reveal_state: Option<(Vec<gpui::EntityId>, Option<gpui::EntityId>, u32)>,
     compact_tabs: bool,
     tab_bar_width: f32,
     zoomed: bool,
@@ -174,6 +175,7 @@ impl TabPanel {
             panels: Vec::new(),
             active_ix: 0,
             tab_bar_scroll_handle: ScrollHandle::new(),
+            tab_reveal_state: None,
             compact_tabs: false,
             tab_bar_width: 880.,
             will_split_placement: None,
@@ -209,7 +211,7 @@ impl TabPanel {
         self.active_ix = active
             .and_then(|id| self.panels.iter().position(|p| p.view().entity_id() == id))
             .unwrap_or(0);
-        self.tab_bar_scroll_handle.scroll_to_item(self.active_ix);
+        self.tab_reveal_state = None;
         cx.emit(PanelEvent::LayoutChanged);
         cx.notify();
     }
@@ -248,7 +250,7 @@ impl TabPanel {
     ) {
         if let Some(ix) = self.panels.iter().position(|p| p.view().entity_id() == id) {
             self.set_active_ix(ix, window, cx);
-            self.tab_bar_scroll_handle.scroll_to_item(ix);
+            self.tab_reveal_state = None;
             self.focus_active_panel(window, cx);
             cx.notify();
         }
@@ -262,7 +264,7 @@ impl TabPanel {
         let last_active_ix = self.active_ix;
 
         self.active_ix = ix;
-        self.tab_bar_scroll_handle.scroll_to_item(ix);
+        self.tab_reveal_state = None;
         self.focus_active_panel(window, cx);
 
         // Sync the active state to all panels
@@ -670,6 +672,16 @@ impl TabPanel {
         let is_bottom_dock = bottom_dock_button.is_some();
 
         let panel_style = dock_area.read(cx).panel_style;
+        // Reveal only on selection/layout changes. Wheel scrolling must not pull back.
+        let visible_ids = self.visible_panels(cx).map(|p| p.view().entity_id()).collect::<Vec<_>>();
+        let active_id = state.active_panel.as_ref().map(|p| p.view().entity_id());
+        let reveal_state = (visible_ids, active_id, self.tab_bar_width.to_bits());
+        if self.tab_reveal_state.as_ref() != Some(&reveal_state) {
+            if let Some(index) = reveal_state.1.and_then(|id| reveal_state.0.iter().position(|visible| *visible == id)) {
+                self.tab_bar_scroll_handle.scroll_to_item(index);
+            }
+            self.tab_reveal_state = Some(reveal_state);
+        }
         let visible_panels = self.visible_panels(cx).collect::<Vec<_>>();
 
         if !self.compact_tabs && visible_panels.len() == 1 && panel_style == PanelStyle::default() {
@@ -935,6 +947,12 @@ impl TabPanel {
 
         v_flex()
             .id("active-panel")
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| { this.tab_reveal_state = None; cx.notify(); }))
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "f2" | "f5") || event.keystroke.key == "enter" && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform) {
+                    this.tab_reveal_state = None; cx.notify();
+                }
+            }))
             .group("")
             .flex_1()
             .when(is_render_in_tabs, |this| this.pt_2())

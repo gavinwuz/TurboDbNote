@@ -4,6 +4,16 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+- Consolidate the legacy MySQL compatibility entry under the MySQL driver details instead of a duplicate settings button. Internal export/import roundtrips, explicit external-client export and cancellation/rejection were verified on an isolated MySQL 8.0 instance; Windows UI, redacted error-detail dialogs and client preference persistence were checked. Non-InnoDB data, spatial columns and selected views/routines/triggers/events require external export. Physical multi-monitor/DPI behavior, real upgrade installation and business servers remain unverified.
+
+- Add an internal MySQL ordinary-table SQL exporter with a consistent InnoDB snapshot, encoded literals, generated-column omission, cancellation, timeout and non-overwriting atomic publication. MySQL driver details can retain multiple external client directories and a default, or explicitly use internal export; official 8.0/8.4 download links require manual ZIP extraction and validation. Transfer failures expose copyable redacted details.
+
+- Reveal the current tab on active-content clicks and edit/run shortcuts. Group the overflow menu into Current page / Opened pages, add category-based closing, and allow supported tabs to be dragged outside into a shared-session window; closing the detached window returns it to the main window.
+
+- Keep the selected tab visible after selection, restoration, reordering and viewport resizing using visible-tab indices and minimal scrolling; preserve manual tab-bar scrolling until the next selection/layout change.
+
+- Confirmed Windows in-app upgrades retain the installation directory and run with progress-only setup instead of repeated wizard pages; restart remains optional. Check stable updates at startup and every four hours while running, with a lightweight 30-minute scheduler and existing skip/download safeguards.
+
 ## [0.1.13] - 2026-12-01
 
 - Unify Redis logical-database navigation in both sidebar layouts, hide confirmed empty databases by default, and isolate each database's keys, filter and SCAN cursor. Sort colon-separated folders before leaf keys, retain full-key tooltips, and load more on scroll with bounded caches.

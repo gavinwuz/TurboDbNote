@@ -358,6 +358,7 @@ impl TableView {
                     | turbodbn_services::DatabaseKind::PostgreSql
                     | turbodbn_services::DatabaseKind::Sqlite
                     | turbodbn_services::DatabaseKind::ClickHouse
+                    | turbodbn_services::DatabaseKind::Redis
             )
             && !self.filter_only
             && self.mongo.is_none()

@@ -13,6 +13,9 @@ pub enum CloseMode {
     Right,
     Left,
     All,
+    Notes,
+    Data,
+    Structure,
 }
 #[derive(Clone)]
 pub struct CloseTabs {
@@ -66,7 +69,21 @@ struct TabDrag {
 }
 impl Render for TabDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().p_2().child(self.label.clone())
+        let name = self.name.clone();
+        div().p_2().child(self.label.clone()).on_mouse_up_out(
+            MouseButton::Left,
+            move |event, window, cx| {
+                let size = window.viewport_size();
+                if event.position.x < px(0.)
+                    || event.position.y < px(0.)
+                    || event.position.x > size.width
+                    || event.position.y > size.height
+                {
+                    cx.set_global(DragOutPosition(window.bounds().origin + event.position));
+                    layout(LayoutAction::Detach(name.clone()), cx);
+                }
+            },
+        )
     }
 }
 pub(crate) fn layout(action: LayoutAction, cx: &mut App) {
@@ -98,6 +115,27 @@ impl Global for TabRouter {}
 pub fn is_fixed(name: &str) -> bool {
     matches!(name, "navigation" | "ai-chat" | "properties" | "schema")
 }
+pub(crate) fn category(name: &str) -> CloseMode {
+    if name.starts_with("note-") || name == "notebook" {
+        return CloseMode::Notes;
+    }
+    match serde_json::from_str::<serde_json::Value>(name)
+        .ok()
+        .and_then(|v| {
+            if v.get(0).and_then(|v| v.as_str()) != Some("data") {
+                return None;
+            }
+            v.get(5).and_then(|v| v.as_str()).map(str::to_owned)
+        })
+        .as_deref()
+    {
+        Some("Grid") => CloseMode::Data,
+        Some(_) => CloseMode::Structure,
+        None => CloseMode::Current,
+    }
+}
+pub(crate) struct DragOutPosition(pub Point<Pixels>);
+impl Global for DragOutPosition {}
 pub fn targets<T: AsRef<str> + Clone>(names: &[T], name: &str, mode: CloseMode) -> Vec<T> {
     if is_fixed(name) {
         return vec![];
@@ -115,6 +153,9 @@ pub fn targets<T: AsRef<str> + Clone>(names: &[T], name: &str, mode: CloseMode) 
                 CloseMode::Right => i > index,
                 CloseMode::Left => i < index,
                 CloseMode::All => true,
+                CloseMode::Notes => matches!(category(name.as_ref()), CloseMode::Notes),
+                CloseMode::Data => matches!(category(name.as_ref()), CloseMode::Data),
+                CloseMode::Structure => matches!(category(name.as_ref()), CloseMode::Structure),
             };
             (keep && !is_fixed(name.as_ref())).then_some(name.clone())
         })
@@ -290,6 +331,13 @@ pub(crate) fn close_menu(mut menu: PopupMenu, name: String, cx: &App) -> PopupMe
         ("tabs.close.right", IconName::ArrowRight, CloseMode::Right),
         ("tabs.close.left", IconName::ArrowLeft, CloseMode::Left),
         ("tabs.close.all", IconName::Delete, CloseMode::All),
+        ("tabs.close.notes", IconName::Delete, CloseMode::Notes),
+        ("tabs.close.data", IconName::Delete, CloseMode::Data),
+        (
+            "tabs.close.structure",
+            IconName::Delete,
+            CloseMode::Structure,
+        ),
     ] {
         let name = name.clone();
         menu = menu.item(
@@ -432,9 +480,31 @@ pub(crate) fn opened_notes(
     window: &mut Window,
     cx: &mut App,
 ) -> PopupMenu {
-    let notes = cx.global::<TabRouter>().2.clone();
+    let mut notes = cx.global::<TabRouter>().2.clone();
+    notes.sort_by_key(|note| note.key != origin);
     let mut terms = Vec::new();
-    for note in notes {
+    let mut last_group = None;
+    for note in notes.iter().cloned() {
+        let current = note.key == origin;
+        if last_group != Some(current) {
+            menu = menu.label(t(
+                cx,
+                if current {
+                    "tabs.group.current"
+                } else {
+                    "tabs.group.opened"
+                },
+            ));
+            terms.push(
+                notes
+                    .iter()
+                    .filter(|n| (n.key == origin) == current)
+                    .map(|n| format!("{} {} {}", n.title, n.project, n.connection))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            last_group = Some(current);
+        }
         let key = note.key.clone();
         let project = if note.project.is_empty() {
             t(cx, "dbwork.ungrouped").to_string()
@@ -495,6 +565,16 @@ pub(crate) fn opened_notes(
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn category_close_preserves_fixed_and_unrelated_tabs() {
+        use super::*;
+        let data = r#"["data","id","db","","t","Grid",1]"#;
+        let er = r#"["data","id","db","","t","Er",1]"#;
+        let names = ["navigation", "note-a", data, er, "settings", "ai-chat"];
+        assert_eq!(targets(&names, data, CloseMode::Data), vec![data]);
+        assert_eq!(targets(&names, data, CloseMode::Structure), vec![er]);
+        assert_eq!(targets(&names, data, CloseMode::Notes), vec!["note-a"]);
+    }
     #[::core::prelude::v1::test]
     fn move_positions_preserve_order_and_boundaries() {
         use super::{MovePosition::*, move_index};

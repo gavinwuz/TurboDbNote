@@ -63,6 +63,8 @@ pub struct Profile {
     pub execution_timeout_seconds: u64,
     pub remember_password: bool,
     pub legacy_library: String,
+    #[serde(skip)]
+    pub export_client_directory: String,
     pub allow_old_auth: bool,
 }
 impl Default for Profile {
@@ -98,6 +100,7 @@ impl Default for Profile {
             execution_timeout_seconds: turbodbn_core::timeouts::DEFAULT_EXECUTION_SECONDS,
             remember_password: false,
             legacy_library: String::new(),
+            export_client_directory: String::new(),
             allow_old_auth: false,
         }
     }
