@@ -40,6 +40,13 @@ fn parse(kind: DatabaseKind, ddl: &str) -> Option<CreateTable> {
         DatabaseKind::ClickHouse => Box::new(ClickHouseDialect {}),
         _ => return None,
     };
+    let normalized;
+    let ddl = if kind == DatabaseKind::MySql {
+        normalized = mysql_parts::options_key(ddl);
+        normalized.as_str()
+    } else {
+        ddl
+    };
     let mut statements = Parser::parse_sql(dialect.as_ref(), ddl).ok()?;
     if statements.len() != 1 {
         return None;
@@ -72,6 +79,16 @@ pub fn sync_ddl(
     current: &Schema,
     desired: &Schema,
 ) -> Result<SyncDraft, String> {
+    sync_ddl_with_policy(kind, database, object, current, desired, false)
+}
+pub fn sync_ddl_with_policy(
+    kind: DatabaseKind,
+    database: &str,
+    object: &Object,
+    current: &Schema,
+    desired: &Schema,
+    allow_extra_index_drops: bool,
+) -> Result<SyncDraft, String> {
     if current.ddl.len() > 256_000
         || desired.ddl.len() > 256_000
         || current.columns.len() > 2000
@@ -82,7 +99,7 @@ pub fn sync_ddl(
     let (left, right) = match (parse(kind, &current.ddl), parse(kind, &desired.ddl)) {
         (Some(left), Some(right)) => (left, right),
         _ if kind == DatabaseKind::MySql => {
-            return mysql_recover(database, object, current, desired);
+            return mysql_recover(database, object, current, desired, allow_extra_index_drops);
         }
         _ => return Err("compare.sync_parse".into()),
     };
@@ -312,9 +329,28 @@ pub fn sync_ddl(
         }
     }
     if kind == DatabaseKind::MySql {
-        let (index_sql, unresolved) =
-            super::super::index_design::sync_mysql(database, object, current, desired);
-        statements.extend(index_sql);
+        let (index_sql, unresolved) = if allow_extra_index_drops {
+            super::super::index_design::sync_mysql_with_policy(
+                database, object, current, desired, true,
+            )
+        } else {
+            super::super::index_design::sync_mysql(database, object, current, desired)
+        };
+        let mut drops = Vec::new();
+        let mut adds = Vec::new();
+        for sql in index_sql {
+            for statement in super::super::mysql_restore::statements(&sql)? {
+                let statement = statement.trim();
+                if statement.starts_with(&format!("ALTER TABLE {target} DROP INDEX ")) {
+                    drops.push(format!("{statement};"));
+                } else {
+                    adds.push(format!("{statement};"));
+                }
+            }
+        }
+        drops.append(&mut statements);
+        drops.extend(adds);
+        statements = drops;
         if unresolved {
             issue(&mut issues, "compare.issue.indexes", "");
         } else {
@@ -440,6 +476,7 @@ fn mysql_recover(
     object: &Object,
     current: &Schema,
     desired: &Schema,
+    allow_extra_index_drops: bool,
 ) -> Result<SyncDraft, String> {
     let (a, b) = (
         mysql_parts::split(&current.ddl).ok_or("compare.sync_parse")?,
@@ -471,12 +508,13 @@ fn mysql_recover(
         schema.ddl = format!("CREATE TABLE _recovered ({})", definitions.join(","));
         schema
     };
-    let mut plan = sync_ddl(
+    let mut plan = sync_ddl_with_policy(
         kind,
         database,
         object,
         &sanitized(current, &a.columns),
         &sanitized(desired, &b.columns),
+        allow_extra_index_drops,
     )?;
     for name in blocked {
         issue(&mut plan.issues, "compare.issue.parse_column", &name);

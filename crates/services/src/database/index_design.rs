@@ -230,6 +230,15 @@ pub(super) fn sync_mysql(
     current: &Schema,
     desired: &Schema,
 ) -> (Vec<String>, bool) {
+    sync_mysql_with_policy(database, object, current, desired, false)
+}
+pub(super) fn sync_mysql_with_policy(
+    database: &str,
+    object: &Object,
+    current: &Schema,
+    desired: &Schema,
+    allow_extra_drops: bool,
+) -> (Vec<String>, bool) {
     let signature = |schema: &Schema, name: &str| -> Option<IndexSignature> {
         let columns = schema.index_columns.get(name)?;
         let row = schema
@@ -307,10 +316,25 @@ pub(super) fn sync_mysql(
         }
         if !exists(desired) {
             if exists(current) {
-                unresolved = true;
+                if allow_extra_drops && a.is_some() && !protected(current, &name) {
+                    let draft = Draft {
+                        name: name.clone(),
+                        columns: vec![],
+                        prefixes: Default::default(),
+                        unique: false,
+                        previous: Some(name.clone()),
+                        drop_only: true,
+                    };
+                    match sql(DatabaseKind::MySql, database, object, current, &draft) {
+                        Ok(sql) => statements.push(sql),
+                        Err(_) => unresolved = true,
+                    }
+                } else {
+                    unresolved = true;
+                }
             }
             continue;
-        } // Extra indexes are never silently dropped.
+        } // Default callers never propose dropping extra indexes.
         let Some((columns, prefixes, unique)) = b else {
             unresolved = true;
             continue;
@@ -323,7 +347,9 @@ pub(super) fn sync_mysql(
             previous: exists(current).then_some(name),
             drop_only: false,
         };
-        match sql(DatabaseKind::MySql, database, object, current, &draft) {
+        let mut post_columns = current.clone();
+        post_columns.columns = desired.columns.clone();
+        match sql(DatabaseKind::MySql, database, object, &post_columns, &draft) {
             Ok(sql) => statements.push(sql),
             Err(_) => unresolved = true,
         }

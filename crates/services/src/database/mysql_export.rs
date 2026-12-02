@@ -2,7 +2,7 @@
 use super::*;
 use futures_util::TryStreamExt;
 use sqlx::{Connection, Row};
-fn fail(error: sqlx::Error) -> String {
+pub(super) fn fail(error: sqlx::Error) -> String {
     if let sqlx::Error::Database(error) = &error {
         let code = error.code().unwrap_or_default();
         if code.bytes().all(|b| b.is_ascii_alphanumeric()) && code.len() <= 8 {
@@ -15,7 +15,7 @@ fn fail(error: sqlx::Error) -> String {
     }
     "export.builtin.failed".into()
 }
-async fn connect(e: &Endpoint) -> Result<sqlx::MySqlConnection, String> {
+pub(super) async fn connect(e: &Endpoint) -> Result<sqlx::MySqlConnection, String> {
     let p = &e.profile;
     let mut options = sqlx::mysql::MySqlConnectOptions::new()
         .host(&p.host)
@@ -41,13 +41,29 @@ async fn connect(e: &Endpoint) -> Result<sqlx::MySqlConnection, String> {
             .ssl_client_cert(&p.client_cert)
             .ssl_client_key(&p.client_key);
     }
-    tokio::time::timeout(
+    let mut db = tokio::time::timeout(
         Duration::from_secs(p.timeout_seconds.clamp(1, 60)),
         sqlx::MySqlConnection::connect_with(&options),
     )
     .await
     .map_err(|_| "export.builtin.timeout".to_string())?
-    .map_err(fail)
+    .map_err(fail)?;
+    ensure_mode(&mut db).await?;
+    Ok(db)
+}
+pub(super) async fn ensure_mode(db: &mut sqlx::MySqlConnection) -> Result<(), String> {
+    let mode: String =
+        sqlx::query_scalar("SELECT CAST(@@SESSION.sql_mode AS CHAR CHARACTER SET utf8mb4)")
+            .fetch_one(db)
+            .await
+            .map_err(fail)?;
+    if mode
+        .split(',')
+        .any(|m| matches!(m, "NO_BACKSLASH_ESCAPES" | "ANSI_QUOTES"))
+    {
+        return Err("script.error.mode".into());
+    }
+    Ok(())
 }
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()
@@ -55,7 +71,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
         .build()
         .map_err(|_| "export.builtin.failed".to_string())
 }
-fn run<T>(
+pub(super) fn run<T>(
     e: &Endpoint,
     c: &Control,
     future: impl std::future::Future<Output = Result<T, String>>,
@@ -78,7 +94,7 @@ pub(super) fn preflight(e: &Endpoint, c: &Control) -> Result<String, String> {
         Ok("utf8mb4".into())
     })
 }
-fn id(name: &str) -> String {
+pub(super) fn id(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 pub(super) fn export(
@@ -100,7 +116,7 @@ pub(super) fn export(
         if all.len() > 20000 {
             return Err("export.builtin.limit".into());
         }
-        let tables = all
+        let mut tables = all
             .iter()
             .filter(|r| {
                 options
@@ -110,6 +126,14 @@ pub(super) fn export(
                     && (options.views || r.get::<String, _>(1) == "BASE TABLE")
             })
             .collect::<Vec<_>>();
+        if let Some(order) = &options.tables {
+            tables.sort_by_key(|row| {
+                order
+                    .iter()
+                    .position(|name| *name == row.get::<String, _>(0))
+                    .unwrap_or(usize::MAX)
+            });
+        }
         if options.tables.as_ref().is_some_and(|names| {
             names
                 .iter()
@@ -247,6 +271,9 @@ pub(super) fn export(
                         .join(",")
                 );
                 let mut stream = sqlx::query(&query).fetch(&mut db);
+                let prefix = format!("INSERT INTO {quoted} ({}) VALUES ", fields.join(","));
+                let mut batch = String::new();
+                let mut batch_rows = 0u64;
                 while let Some(row) = stream.try_next().await.map_err(fail)? {
                     c.check()?;
                     let mut values = Vec::new();
@@ -286,13 +313,24 @@ pub(super) fn export(
                         };
                         values.push(value);
                     }
-                    writeln!(
-                        out,
-                        "INSERT INTO {quoted} ({}) VALUES ({});",
-                        fields.join(","),
-                        values.join(",")
-                    )
-                    .map_err(io_error)?;
+                    let tuple = format!("({})", values.join(","));
+                    if batch_rows > 0
+                        && (batch_rows >= options.batch_size as u64
+                            || prefix.len() + batch.len() + tuple.len() + 4 > 512 * 1024)
+                    {
+                        writeln!(
+                            out,
+                            "-- TurboDBNote batch rows: {batch_rows}\n{prefix}{batch};"
+                        )
+                        .map_err(io_error)?;
+                        batch.clear();
+                        batch_rows = 0;
+                    }
+                    if batch_rows > 0 {
+                        batch.push(',');
+                    }
+                    batch.push_str(&tuple);
+                    batch_rows += 1;
                     total_rows += 1;
                     if total_rows % 1000 == 0 {
                         notify(
@@ -307,6 +345,13 @@ pub(super) fn export(
                         );
                     }
                 }
+                if batch_rows > 0 {
+                    writeln!(
+                        out,
+                        "-- TurboDBNote batch rows: {batch_rows}\n{prefix}{batch};"
+                    )
+                    .map_err(io_error)?;
+                }
             }
             let after = sqlx::raw_sql(&format!("SHOW CREATE TABLE {quoted}"))
                 .fetch_one(&mut db)
@@ -314,7 +359,9 @@ pub(super) fn export(
                 .map_err(fail)?
                 .try_get_unchecked::<String, _>(1)
                 .map_err(fail)?;
-            if ddl != after {
+            if super::super::comparison::mysql_definition_key(&ddl)
+                != super::super::comparison::mysql_definition_key(&after)
+            {
                 return Err("export.builtin.changed".into());
             }
             notify(

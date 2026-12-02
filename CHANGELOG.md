@@ -4,6 +4,12 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-03
+
+- Verified with 510 passing workspace tests, Clippy, isolated MySQL 8.0 transfers without external clients, and Windows native-window schema preview/authorization/execution and redacted error details. Complex primary/unique/foreign-key migrations and real business servers remain outside this validation.
+
+- Unify native modern-MySQL preflight, SQL-file import, connection transfer and new-database copy. Add create-missing / reviewed schema synchronization / confirmed selected-table rebuild policies with frozen schema checks, staged source data and transactional InnoDB writes; stop unsupported dependencies and preserve redacted parent messages in copied error details.
+
 ## [0.1.14] - 2026-12-02
 
 - Consolidate the legacy MySQL compatibility entry under the MySQL driver details instead of a duplicate settings button. Internal export/import roundtrips, explicit external-client export and cancellation/rejection were verified on an isolated MySQL 8.0 instance; Windows UI, redacted error-detail dialogs and client preference persistence were checked. Non-InnoDB data, spatial columns and selected views/routines/triggers/events require external export. Physical multi-monitor/DPI behavior, real upgrade installation and business servers remain unverified.

@@ -212,7 +212,10 @@ impl DatabaseView {
             .filter(|p| p.kind == profile.kind)
             .filter_map(|p| self.saved_connection(p.id, cx).ok())
             .collect::<Vec<_>>();
-        if mode == Mode::Export {
+        if matches!(
+            mode,
+            Mode::Export | Mode::ImportFile | Mode::Copy | Mode::ImportConnection
+        ) {
             let directory = transfer::mysql_export_client_directory()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
@@ -337,30 +340,50 @@ impl DatabaseView {
     }
 }
 impl TransferView {
-    fn export_error(&self, error: &str, stage: &str, cx: &mut Context<Self>) {
+    fn error_summary(&self, error: &str, cx: &App) -> String {
+        let mut summary = crate::locale::message(
+            cx,
+            if error.starts_with("export.builtin.failed") {
+                "export.builtin.failed"
+            } else if error.starts_with("transfer.native.failed") {
+                "transfer.native.failed"
+            } else {
+                error
+            },
+        )
+        .to_string();
+        for choice in &self.choices {
+            if let Some(secret) = &choice.cached
+                && !secret.is_empty()
+            {
+                summary = summary.replace(secret, "***");
+            }
+        }
+        summary
+    }
+    fn diagnostic_text(&self, error: &str, stage: &str, cx: &App) -> String {
+        let summary = self.error_summary(error, cx);
         let code = crate::operation_log::failure_class(error);
-        let detail = format!(
-            "Task: {}\nApp: {}\nStage: {}\nElapsed ms: {}\nCategory: {:?}\nDiagnostic: {}",
+        format!(
+            "Message: {}\nTask: {}\nApp: {}\nStage: {}\nElapsed ms: {}\nCategory: {:?}\nDiagnostic: {}",
+            summary,
             self.log_id,
             env!("CARGO_PKG_VERSION"),
             stage,
             self.log_started.elapsed().as_millis(),
             code,
-            if error.starts_with("export.") {
+            if error.starts_with("export.") || error.starts_with("transfer.native.") {
                 error
             } else {
                 "transfer.failed"
             }
-        );
+        )
+    }
+    fn export_error(&self, error: &str, stage: &str, cx: &mut Context<Self>) {
+        let summary = self.error_summary(error, cx);
+        let detail = self.diagnostic_text(error, stage, cx);
         feedback::action_error(
-            crate::locale::message(
-                cx,
-                if error.starts_with("export.builtin.failed") {
-                    "export.builtin.failed"
-                } else {
-                    error
-                },
-            ),
+            summary.into(),
             crate::locale::t(cx, "export.error.details"),
             move |window, cx| {
                 let text = detail.clone();
@@ -1173,7 +1196,27 @@ impl TransferView {
             } else {
                 transfer::preview_grid(&source_endpoint, sample.as_deref()).map(|grid| (grid, None))
             };
-            result.map(|(preview, file)| (preview, file, charset))
+            let native_plan = if contents.schema
+                && matches!(mode, Mode::Copy | Mode::ImportConnection)
+                && source_endpoint.profile.kind == DatabaseKind::MySql
+                && !mysql::uses_legacy(&source_endpoint.profile)
+                && source_endpoint.profile.export_client_directory.is_empty()
+            {
+                Some(transfer::mysql_transfer_plan(
+                    &source_endpoint,
+                    target_endpoint.as_ref().ok_or("transfer.native.target")?,
+                    mode,
+                    &target_database,
+                    &options,
+                    &control,
+                )?)
+            } else {
+                None
+            };
+            result.map(|(mut preview, file)| {
+                preview.native_plan = native_plan;
+                (preview, file, charset)
+            })
         });
         self.task = Some(cx.spawn(async move |view, cx| {
             let result = work.await;
@@ -1221,9 +1264,10 @@ impl TransferView {
                         }
                         this.source_charset = charset;
                         this.write_log(crate::operation_log::Phase::Succeeded, None, cx);
+                        this.options.native_plan = preview.native_plan.take();
                         this.preview = preview;
                         this.preview_file = file;
-                        this.reviewed = Some(signature);
+                        this.reviewed = Some(this.signature(cx));
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -1290,6 +1334,21 @@ impl TransferView {
     }
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.running || self.previewing {
+            return;
+        }
+        let native_structure = self.schema
+            && matches!(self.mode, Mode::Copy | Mode::ImportConnection)
+            && self.choices[self.source].profile.kind == DatabaseKind::MySql
+            && !mysql::uses_legacy(&self.choices[self.source].profile)
+            && self.choices[self.source]
+                .profile
+                .export_client_directory
+                .is_empty();
+        if native_structure
+            && (self.reviewed.as_ref() != Some(&self.signature(cx))
+                || self.options.native_plan.as_ref().is_none_or(|p| p.blocked))
+        {
+            feedback::error(crate::locale::t(cx, "transfer.native.preview"), cx);
             return;
         }
         if self.restore_new && self.reviewed.as_ref() != Some(&self.signature(cx)) {
@@ -1403,6 +1462,18 @@ impl TransferView {
                 "transfer.confirm_tables",
                 &[("tables", &tables)],
             ));
+        }
+        if let Some(plan) = &self.options.native_plan {
+            let sql = plan
+                .steps
+                .iter()
+                .map(|s| s.sql.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            body.push_str("\n\n");
+            body.push_str(&crate::locale::t(cx, "transfer.native.confirm"));
+            body.push('\n');
+            body.push_str(&sql);
         }
         if self.restore_new {
             body.push_str(&crate::locale::tr(
@@ -1767,17 +1838,7 @@ impl TransferView {
                                 .and_then(|r| r.as_ref().err())
                                 .map(|e| e.as_str())
                                 .unwrap_or("transfer.failed");
-                            let text = format!(
-                                "Task: {}\nApp: {}\nElapsed ms: {}\nDiagnostic: {}",
-                                this.log_id,
-                                env!("CARGO_PKG_VERSION"),
-                                this.log_started.elapsed().as_millis(),
-                                if error.starts_with("export.") {
-                                    error.to_string()
-                                } else {
-                                    format!("{:?}", crate::operation_log::failure_class(error))
-                                }
-                            );
+                            let text = this.diagnostic_text(error, "transfer", cx);
                             window.open_dialog(cx, move |dialog, _, cx| {
                                 let text = text.clone();
                                 dialog
@@ -2425,7 +2486,18 @@ impl Render for TransferView {
                         .disabled(locked || self.mode == Mode::Copy)
                         .on_click(cx.listener(|this, value, _, cx| {
                             this.schema = *value;
-                            this.options.write_mode = WriteMode::Append;
+                            this.options.write_mode = if this.mode == Mode::ImportConnection
+                                && this.choices[this.source].profile.kind == DatabaseKind::MySql
+                                && this.choices[this.source]
+                                    .profile
+                                    .export_client_directory
+                                    .is_empty()
+                                && this.options.schema_mode != transfer::SchemaMode::Rebuild
+                            {
+                                WriteMode::Upsert
+                            } else {
+                                WriteMode::Append
+                            };
                             this.reviewed = None;
                             cx.notify();
                         })),
@@ -2445,6 +2517,114 @@ impl Render for TransferView {
                         })),
                 );
             body = body.child(params);
+            if self.schema
+                && matches!(self.mode, Mode::Copy | Mode::ImportConnection)
+                && kind == DatabaseKind::MySql
+                && !legacy
+                && self.choices[self.source]
+                    .profile
+                    .export_client_directory
+                    .is_empty()
+            {
+                body = body.child(crate::locale::t(cx, "transfer.schema.title"));
+                let label = match self.options.schema_mode {
+                    transfer::SchemaMode::CreateMissing => "transfer.schema.create",
+                    transfer::SchemaMode::Synchronize => "transfer.schema.sync",
+                    transfer::SchemaMode::Rebuild => "transfer.schema.rebuild",
+                };
+                let owner = cx.entity().downgrade();
+                body = body.child(
+                    Button::new("transfer-schema-mode")
+                        .label(crate::locale::t(cx, label))
+                        .disabled(locked || self.mode == Mode::Copy)
+                        .dropdown_menu(move |mut menu, _, cx| {
+                            for (mode, key) in [
+                                (
+                                    transfer::SchemaMode::CreateMissing,
+                                    "transfer.schema.create",
+                                ),
+                                (transfer::SchemaMode::Synchronize, "transfer.schema.sync"),
+                                (transfer::SchemaMode::Rebuild, "transfer.schema.rebuild"),
+                            ] {
+                                let owner = owner.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(crate::locale::t(cx, key)).on_click(
+                                        move |_, _, cx| {
+                                            let _ = owner.update(cx, |this, cx| {
+                                                this.options.schema_mode = mode;
+                                                this.options.write_mode =
+                                                    if mode != transfer::SchemaMode::Rebuild {
+                                                        WriteMode::Upsert
+                                                    } else {
+                                                        WriteMode::Append
+                                                    };
+                                                this.options.allow_risky_schema = false;
+                                                this.options.native_plan = None;
+                                                this.reviewed = None;
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        }),
+                );
+                let hint = match self.options.schema_mode {
+                    transfer::SchemaMode::CreateMissing => "transfer.schema.create_hint",
+                    transfer::SchemaMode::Synchronize => "transfer.schema.sync_hint",
+                    transfer::SchemaMode::Rebuild => "transfer.schema.rebuild_hint",
+                };
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(crate::locale::t(cx, hint)),
+                );
+                if self.options.schema_mode == transfer::SchemaMode::Synchronize {
+                    body = body.child(
+                        gpui_component::checkbox::Checkbox::new("allow-risky-schema")
+                            .label(crate::locale::t(cx, "transfer.schema.risky"))
+                            .checked(self.options.allow_risky_schema)
+                            .disabled(locked)
+                            .on_click(cx.listener(|this, value, _, cx| {
+                                this.options.allow_risky_schema = *value;
+                                this.options.native_plan = None;
+                                this.reviewed = None;
+                                cx.notify();
+                            })),
+                    );
+                }
+                if self.reviewed.as_ref() == Some(&self.signature(cx))
+                    && let Some(plan) = &self.options.native_plan
+                {
+                    let sql = plan
+                        .steps
+                        .iter()
+                        .map(|s| s.sql.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let copy = sql.clone();
+                    body = body.child(
+                        Button::new("copy-schema-sync-sql")
+                            .icon(IconName::Copy)
+                            .label(crate::locale::t(cx, "transfer.schema.copy_sql"))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                            }),
+                    );
+                    body = body.child(
+                        div()
+                            .id("schema-sync-preview")
+                            .max_h(px(160.))
+                            .overflow_y_scroll()
+                            .child(sql),
+                    );
+                    if plan.blocked {
+                        body = body.child(crate::locale::t(cx, "transfer.native.preview"));
+                    }
+                }
+            }
             if self.data {
                 let mode_label = match self.options.write_mode {
                     WriteMode::Append => "transfer.mode.append",
@@ -2461,7 +2641,16 @@ impl Render for TransferView {
                                 Button::new("transfer-write-mode")
                                     .label(crate::locale::t(cx, mode_label))
                                     .dropdown_caret(true)
-                                    .disabled(locked || self.schema)
+                                    .disabled(
+                                        locked
+                                            || (self.schema
+                                                && (self.options.schema_mode
+                                                    == transfer::SchemaMode::Rebuild
+                                                    || !self.choices[self.source]
+                                                        .profile
+                                                        .export_client_directory
+                                                        .is_empty())),
+                                    )
                                     .dropdown_menu(move |mut menu, _, cx| {
                                         for (mode, label) in [
                                             (WriteMode::Append, "transfer.mode.append"),
@@ -2915,15 +3104,26 @@ impl Render for TransferView {
                         },
                     )),
             )
-            .when(file_import, |el| {
-                el.child(
-                    Button::new("preview-input-file")
-                        .icon(IconName::Search)
-                        .label(crate::locale::t(cx, "transfer.preview"))
-                        .disabled(locked)
-                        .on_click(cx.listener(|this, _, _, cx| this.preview(cx))),
-                )
-            })
+            .when(
+                file_import
+                    || (self.schema
+                        && kind == DatabaseKind::MySql
+                        && !legacy
+                        && matches!(self.mode, Mode::Copy | Mode::ImportConnection)
+                        && self.choices[self.source]
+                            .profile
+                            .export_client_directory
+                            .is_empty()),
+                |el| {
+                    el.child(
+                        Button::new("preview-input-file")
+                            .icon(IconName::Search)
+                            .label(crate::locale::t(cx, "transfer.preview"))
+                            .disabled(locked)
+                            .on_click(cx.listener(|this, _, _, cx| this.preview(cx))),
+                    )
+                },
+            )
             .when(
                 self.restore_new && self.reviewed.as_ref() == Some(&self.signature(cx)),
                 |el| {

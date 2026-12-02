@@ -236,7 +236,10 @@ mod tests {
 
 #[path = "schema_sync.rs"]
 mod schema_sync;
-pub use schema_sync::{SyncDraft, sync_ddl};
+pub use schema_sync::{SyncDraft, sync_ddl, sync_ddl_with_policy};
+pub(crate) fn mysql_definition_key(ddl: &str) -> String {
+    schema_sync::mysql_parts::options_key(ddl)
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct CompareOptions {

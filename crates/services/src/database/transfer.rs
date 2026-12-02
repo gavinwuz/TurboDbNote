@@ -6,11 +6,16 @@ mod diagnostic;
 mod export_text;
 #[path = "mysql_export.rs"]
 mod mysql_builtin;
+#[path = "mysql_transfer.rs"]
+mod mysql_native;
 #[path = "transfer_options.rs"]
 mod options;
 #[path = "pg_sql_guard.rs"]
 mod pg_sql_guard;
-pub use options::{ObjectChoice, Options, Preview, WriteMode, preview_grid};
+pub use mysql_native::plan as mysql_transfer_plan;
+pub use options::{
+    NativePlan, NativeStep, ObjectChoice, Options, Preview, SchemaMode, WriteMode, preview_grid,
+};
 // Disk-backed, cancellable database transfers. No query-preview row or byte limits.
 use crate::{
     DatabaseKind,
@@ -149,6 +154,20 @@ pub fn preflight(
     new_database: &str,
     c: &Control,
 ) -> Result<String, String> {
+    c.check()?;
+    if source.profile.kind == DatabaseKind::MySql
+        && (source.profile.mysql_raw_gbk || target.is_some_and(|t| t.profile.mysql_raw_gbk))
+    {
+        return Err("mysql.gbk.transfer_disabled".into());
+    }
+    if target.is_some_and(|t| crate::mysql::uses_legacy(&t.profile))
+        && matches!(mode, Mode::ImportFile | Mode::ImportConnection)
+    {
+        return Err("transfer.native.legacy".into());
+    }
+    if builtin_mysql(source) && (target.is_none() || target.is_some_and(builtin_mysql)) {
+        return mysql_native::preflight(source, target, mode, new_database, c);
+    }
     if mode == Mode::Export && builtin_mysql(source) {
         return mysql_builtin::preflight(source, c);
     }
@@ -294,7 +313,12 @@ pub fn validate_options(
 ) -> Result<(), String> {
     options.validate(mode, contents, &source.profile)?;
     if mode == Mode::ImportConnection && !contents.schema && contents.data {
-        options::preflight_data(source, target.ok_or("请选择目标连接")?, options, c)?;
+        let target = target.ok_or("请选择目标连接")?;
+        if builtin_mysql(source) && builtin_mysql(target) {
+            mysql_native::validate_data(source, target, options, c)?;
+        } else {
+            options::preflight_data(source, target, options, c)?;
+        }
     }
     Ok(())
 }
@@ -352,6 +376,15 @@ impl Job {
         }
         if self.source.profile.kind == DatabaseKind::ClickHouse {
             return clickhouse::run(self, &control, tx);
+        }
+        if builtin_mysql(&self.source)
+            && matches!(self.mode, Mode::Copy | Mode::ImportConnection)
+            && self.target.as_ref().is_some_and(builtin_mysql)
+        {
+            supported(&self.source.profile)?;
+            self.options
+                .validate(self.mode, self.contents, &self.source.profile)?;
+            return mysql_native::transfer(self, &control, tx);
         }
         supported(&self.source.profile)?;
         self.options
@@ -1364,6 +1397,9 @@ fn mysql_import(
     c: &Control,
     tx: &async_channel::Sender<Event>,
 ) -> Result<(), String> {
+    if builtin_mysql(target) {
+        return mysql_native::import_file(target, path, c, tx);
+    }
     c.check()?;
     let snapshot = freeze_file(path, c)?;
     let mut header = vec![];
@@ -1449,6 +1485,9 @@ fn feed_command(
     result
 }
 fn query(endpoint: &Endpoint, sql: &str) -> Result<String, String> {
+    if builtin_mysql(endpoint) {
+        return mysql_native::query(endpoint, sql);
+    }
     query_inner(endpoint, sql, false)
 }
 fn query_inner(endpoint: &Endpoint, sql: &str, sample: bool) -> Result<String, String> {

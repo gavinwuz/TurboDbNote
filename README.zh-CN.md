@@ -12,7 +12,7 @@ Note 名称与 `.note` 文件名（不含后缀）统一，重命名笔记和另
 
 基于 Rust 与 GPUI 的原生 SQL Notebook 和数据库工作台，将 SQL、Markdown、任务笔记、数据库浏览及 AI 对话放在一起。
 
-**版本 0.1.14 · Windows 与 Linux x64**
+**版本 0.1.15 · Windows 与 Linux x64**
 
 [下载](https://github.com/gavinwuz/TurboDbNote/releases) · [更新日志](CHANGELOG.zh-CN.md) · [发布流程](docs/releasing.zh-CN.md)
 
@@ -220,3 +220,5 @@ Markdown 单元可粘贴 PNG 截图，附件以内容哈希保存在笔记旁的
 Windows 应用内升级需明确确认，保留安装目录，仅展示安装进度、不重复安装向导，默认升级后重启；首次安装保留向导。
 
 MySQL 驱动详情可独立管理 mysql／mysqldump 目录；未指定导出客户端时，现代 MySQL SQL 文件导出走内置普通表／InnoDB 快照通路，未支持对象与引擎明确要求外部工具。官方下载入口需人工下载解压，尚非已校验的托管安装器。
+
+未指定外部客户端时，现代 MySQL 的连接间传输、复制新库与 SQL 文件导入也统一走内置连接。结构与数据提供仅创建缺失表、预览同步结构和明确确认后重建三种策略；删除前暂存来源数据，数据以 InnoDB 事务写入，DDL 不承诺整体回滚。异常详情复制包含上级脱敏提示。

@@ -12,7 +12,7 @@ The single-pane database tree persists target-scoped directory snapshots in conn
 
 A native SQL Notebook and database workbench built with Rust and GPUI. Write SQL, Markdown and task notes alongside database browsing and AI chat.
 
-**Version 0.1.14 · Windows and Linux x64**
+**Version 0.1.15 · Windows and Linux x64**
 
 [Download](https://github.com/gavinwuz/TurboDbNote/releases) · [Changelog](CHANGELOG.md) · [Release workflow](docs/releasing.md)
 
@@ -220,3 +220,5 @@ Markdown cells accept PNG screenshot paste, saving local content-addressed attac
 Windows in-app updates require explicit confirmation, retain the installation directory and show installation progress without setup pages; restart is enabled by default. First-time installation retains the wizard.
 
 MySQL driver details can manage external mysql/mysqldump directories independently from the query driver. Without an explicit export client, modern MySQL SQL-file exports use the internal ordinary-table/InnoDB snapshot path. Unsupported objects and engines require an external client; official-version downloads are manual links, not a verified managed installer.
+
+Modern MySQL without an external client now uses the internal protocol for connection transfers, new-database copies and SQL-file imports as well. Schema/data transfers offer create-missing, reviewed schema synchronization and explicitly confirmed rebuild policies. Source data is staged before target deletion; data writes use InnoDB transactions, while DDL is not globally rollback-safe. Error-detail copying includes the parent redacted message.

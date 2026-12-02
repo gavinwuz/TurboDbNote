@@ -8,8 +8,32 @@ pub enum WriteMode {
     Replace,
     Upsert,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum SchemaMode {
+    #[default]
+    CreateMissing,
+    Synchronize,
+    Rebuild,
+}
+#[derive(Clone, Serialize)]
+pub struct NativePlan {
+    pub source: String,
+    pub target: String,
+    pub steps: Vec<NativeStep>,
+    pub blocked: bool,
+}
+#[derive(Clone, Serialize)]
+pub struct NativeStep {
+    pub table: String,
+    pub source_ddl: String,
+    pub target_ddl: Option<String>,
+    pub sql: String,
+}
 #[derive(Clone, Serialize)]
 pub struct Options {
+    pub schema_mode: SchemaMode,
+    pub allow_risky_schema: bool,
+    pub native_plan: Option<NativePlan>,
     pub restore: Option<super::super::mysql_restore::Options>,
     pub collation: Option<String>,
     pub crlf: bool,
@@ -25,6 +49,9 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            schema_mode: SchemaMode::CreateMissing,
+            allow_risky_schema: false,
+            native_plan: None,
             restore: None,
             collation: None,
             crlf: false,
@@ -84,7 +111,12 @@ impl Options {
             return Err("SQL 文件按原始脚本执行，不支持改写导入模式或筛选表".into());
         }
         if self.write_mode != WriteMode::Append
-            && (mode != Mode::ImportConnection || contents.schema || !contents.data)
+            && (mode != Mode::ImportConnection
+                || (contents.schema
+                    && (self.schema_mode == SchemaMode::Rebuild
+                        || profile.kind != DatabaseKind::MySql
+                        || !profile.export_client_directory.is_empty()))
+                || !contents.data)
         {
             return Err("覆盖或更新插入仅适用于连接间的仅数据导入".into());
         }
@@ -110,6 +142,7 @@ pub struct ObjectChoice {
 }
 #[derive(Clone, Default)]
 pub struct Preview {
+    pub native_plan: Option<NativePlan>,
     pub objects: Vec<ObjectChoice>,
     pub table: String,
     pub columns: Vec<String>,
@@ -950,6 +983,40 @@ fn mysql_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn schema_and_data_upsert_is_only_available_to_native_mysql() {
+        let options = Options {
+            schema_mode: SchemaMode::Synchronize,
+            write_mode: WriteMode::Upsert,
+            ..Default::default()
+        };
+        let contents = Contents {
+            schema: true,
+            data: true,
+        };
+        let mut profile = Profile {
+            kind: DatabaseKind::MySql,
+            ..Default::default()
+        };
+        assert!(
+            options
+                .validate(Mode::ImportConnection, contents, &profile)
+                .is_ok()
+        );
+        profile.export_client_directory = "explicit-client".into();
+        assert!(
+            options
+                .validate(Mode::ImportConnection, contents, &profile)
+                .is_err()
+        );
+        profile.export_client_directory.clear();
+        profile.kind = DatabaseKind::Sqlite;
+        assert!(
+            options
+                .validate(Mode::ImportConnection, contents, &profile)
+                .is_err()
+        );
+    }
     #[test]
     fn sqlite_object_exclusions_preserve_other_definitions() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
