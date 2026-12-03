@@ -4,6 +4,8 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-03
+
 - Verified with 515 passing workspace tests (one ignored), Clippy and isolated Windows UI checks. Stabilize the localhost ClickHouse HTTP fixture by explicitly using blocking accepted sockets on Windows; no production transport retry behavior changes.
 
 - Preserve column types/comments for mapped JOIN and aliased query columns and each script rowset without enabling unsafe editing. Clear obsolete single-query errors when running a batch; retain semicolon-aware multi-line parsing. Show full cell content in an adjustable right pane while keeping the result table visible.
