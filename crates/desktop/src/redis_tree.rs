@@ -10,6 +10,33 @@ pub(super) struct RedisPage {
 }
 
 impl DatabaseView {
+    pub(crate) fn redis_note_applied(
+        &mut self,
+        id: Uuid,
+        generation: u64,
+        database: &str,
+        deleted: Option<&[u8]>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.note_generation(id) != generation {
+            return;
+        }
+        if let Some(key) = deleted {
+            for (scope, page) in &mut self.tree.redis_pages {
+                if scope.id == id && scope.generation == generation && scope.database == database {
+                    page.items
+                        .retain(|item| item.key.as_deref().unwrap_or(item.name.as_bytes()) != key);
+                    page.sequence = page.sequence.wrapping_add(1);
+                    page.busy = false;
+                }
+            }
+        }
+        self.tree.redis_stats.remove(&id);
+        self.tree.redis_stats_loading.remove(&id);
+        self.tree.revision += 1;
+        cx.notify();
+    }
+
     pub(super) fn load_redis_stats(&mut self, id: Uuid, cx: &mut Context<Self>) {
         let generation = self.note_generation(id);
         if self
@@ -17,7 +44,7 @@ impl DatabaseView {
             .redis_stats
             .get(&id)
             .is_some_and(|(saved, _)| *saved == generation)
-            || self.tree.redis_stats_loading.contains(&id)
+            || self.tree.redis_stats_loading.contains_key(&id)
         {
             return;
         }
@@ -32,10 +59,15 @@ impl DatabaseView {
             workbench::Action::RedisDatabaseStats,
             cx,
         );
-        self.tree.redis_stats_loading.insert(id);
+        self.tree.redis_stats_next = self.tree.redis_stats_next.wrapping_add(1);
+        let sequence = self.tree.redis_stats_next;
+        self.tree.redis_stats_loading.insert(id, sequence);
         cx.spawn(async move |owner, cx| {
             let reply = receiver.recv().await;
             let _ = owner.update(cx, |this, cx| {
+                if this.tree.redis_stats_loading.get(&id) != Some(&sequence) {
+                    return;
+                }
                 this.tree.redis_stats_loading.remove(&id);
                 if this.note_generation(id) != generation {
                     return;

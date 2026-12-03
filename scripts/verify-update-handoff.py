@@ -30,6 +30,7 @@ fn main(){
 '''
 INSTALLER=r'''fn main(){
  for flag in ["/SILENT","/SUPPRESSMSGBOXES","/NORESTART","/TURBODBNUPDATE=1"] { assert!(std::env::args().any(|arg|arg==flag),"Missing upgrade flag"); }
+ assert!(std::env::args().any(|arg|arg=="/LANG=chinesesimp"||arg=="/LANG=english"),"Missing explicit installer language");
  let exe=std::env::current_exe().unwrap();
  let target=std::env::args().find_map(|a|a.strip_prefix("/DIR=").map(str::to_owned)).unwrap();
  let app=std::path::Path::new(&target).join("turbodbnote.exe");

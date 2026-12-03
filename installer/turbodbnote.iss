@@ -40,6 +40,11 @@ LicenseFile={#SourceDir}\LICENSE
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; Resolve language before the wizard, including updates launched by older helpers.
+ShowLanguageDialog=no
+UsePreviousLanguage=yes
+UsePreviousAppDir=yes
+UsePreviousTasks=yes
 DisableWelcomePage=no
 WizardImageFile=assets/update-wizard.bmp,assets/update-wizard@2x.bmp,assets/update-wizard@3x.bmp
 WizardSmallImageFile=assets/update-small.bmp,assets/update-small@2x.bmp,assets/update-small@3x.bmp
@@ -64,12 +69,31 @@ Name: "{autodesktop}\TurboDBNote"; Filename: "{app}\turbodbnote.exe"; WorkingDir
 
 ; No automatic launch and no deletion of user data directories on uninstall.
 
+[CustomMessages]
+english.UpgradeConfirm=Upgrade TurboDBNote to {#AppVersion}? Your installation location and user data will be retained.
+chinesesimp.UpgradeConfirm=升级 TurboDBNote 到 {#AppVersion}？将保留安装位置和用户数据。
+
 [Code]
+var
+  ExistingInstall: Boolean;
+
+function InitializeSetup(): Boolean;
+var
+  InstallLocation: String;
+begin
+  ExistingInstall := RegQueryStringValue(HKCU,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{48E57826-489A-4C7B-A181-FBA086AB71D6}_is1',
+    'InstallLocation', InstallLocation);
+  Result := True;
+  if ExistingInstall and not WizardSilent and
+    (ExpandConstant('{param:TURBODBNUPDATE|0}') <> '1') then
+    Result := MsgBox(CustomMessage('UpgradeConfirm'), mbConfirmation, MB_YESNO) = IDYES;
+end;
+
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   { Updates retain the explicitly frozen installation directory. }
-  Result := (ExpandConstant('{param:TURBODBNUPDATE|0}') = '1') and
-    (PageID = wpSelectDir);
+  Result := ExistingInstall or (ExpandConstant('{param:TURBODBNUPDATE|0}') = '1');
 end;
 
 procedure InitializeWizard;

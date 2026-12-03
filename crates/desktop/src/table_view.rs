@@ -125,6 +125,7 @@ pub struct TableView {
     redis_read_at: std::time::Instant,
     redis_truncated: bool,
     redis_clock: Option<Task<()>>,
+    redis_toolbar_scroll: ScrollHandle,
     document: Option<Entity<crate::result_document::ResultDocument>>,
     json_mode: bool,
     key: String,
@@ -173,6 +174,9 @@ impl TableView {
             grid.vertical_scroll_handle.0.borrow().base_handle.clone(),
             grid.horizontal_scroll_handle.base_handle().clone(),
         ];
+        if self.target.kind == turbodbn_services::DatabaseKind::Redis {
+            handles.push(self.redis_toolbar_scroll.clone());
+        }
         if let Some(document) = &self.document {
             handles.extend(document.read(cx).note_scroll_handles());
         }
@@ -555,6 +559,7 @@ impl TableView {
             redis_read_at: std::time::Instant::now(),
             redis_truncated: false,
             redis_clock: None,
+            redis_toolbar_scroll: ScrollHandle::new(),
             document: None,
             json_mode: false,
             grid_state,
@@ -688,7 +693,11 @@ impl TableView {
                         .collect(),
                     cursor: self.redis_cursor.clone(),
                     offset: self.offset,
-                    size: 100,
+                    size: if self.notebook.is_some() {
+                        self.options.page_size
+                    } else {
+                        100
+                    },
                 },
                 cx,
             );
@@ -763,7 +772,61 @@ impl TableView {
                 });
                 return;
             }
+            Ok(Reply::NoteResult(result))
+                if self.target.kind == turbodbn_services::DatabaseKind::Redis =>
+            {
+                let Some(meta) = result.grid.and_then(|g| g.redis) else {
+                    self.receive(Err("redis.note.invalid".into()), cx);
+                    return;
+                };
+                if let Some(note) = &mut self.notebook {
+                    note.source.editable = meta.editable;
+                    note.source.redis = Some(meta.clone());
+                }
+                self.elapsed_ms = result.elapsed_ms;
+                let text = serde_json::to_string_pretty(&result.rows).ok();
+                self.receive(
+                    Ok(Reply::RedisValue(
+                        turbodbn_services::database::redis_value::ValuePage {
+                            rows: result.rows,
+                            kind: meta.kind,
+                            ttl: meta.ttl,
+                            cursor: meta.cursor,
+                            offset: result.offset,
+                            text,
+                            truncated: false,
+                        },
+                    )),
+                    cx,
+                );
+                return;
+            }
             Ok(Reply::RedisValue(page)) => {
+                if let Some(note) = &mut self.notebook {
+                    note.redis_pages
+                        .entry(page.offset)
+                        .or_insert_with(|| note.plan.sql.clone());
+                    if let Some(cursor) = &page.cursor {
+                        if note.redis_pages.len() < 256 {
+                            let mut sql = note.plan.sql.clone();
+                            if let Ok(mut args) =
+                                turbodbn_services::database::redis_value::read_command(&sql)
+                                && args[0].ends_with("SCAN")
+                            {
+                                args[2] = cursor.clone();
+                                sql = args
+                                    .iter()
+                                    .map(|a| serde_json::to_string(a).unwrap_or_default())
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                            }
+                            note.redis_pages
+                                .insert(page.offset + page.rows.values.len().max(1), sql);
+                        } else {
+                            crate::feedback::error(t(cx, "redis.note.page_limit"), cx);
+                        }
+                    }
+                }
                 self.redis_kind = page.kind.clone();
                 self.redis_ttl = page.ttl;
                 self.redis_read_at = std::time::Instant::now();
@@ -790,7 +853,11 @@ impl TableView {
                 self.copy_selection = Default::default();
                 self.rows = page.rows;
                 self.offset = page.offset;
-                self.more = page.cursor.is_some();
+                self.more = page.cursor.is_some()
+                    && self
+                        .notebook
+                        .as_ref()
+                        .is_none_or(|n| n.redis_pages.len() < 256);
                 self.redis_cursor = page.cursor.unwrap_or_else(|| "0".into());
                 self.sql = page.text.unwrap_or_default();
                 self.notice = crate::locale::tr(
@@ -857,7 +924,19 @@ impl TableView {
                 self.options = self.last_options.clone();
                 self.offset = self.options.offset;
                 self.committing = false;
-                crate::feedback::error(e.clone(), cx);
+                if self.target.kind == turbodbn_services::DatabaseKind::Redis {
+                    crate::feedback::redis_failure(
+                        &e,
+                        self.notebook.as_ref().and_then(|n| n.ticket),
+                        self.notebook
+                            .as_ref()
+                            .map(|n| n.started.elapsed().as_millis() as u64)
+                            .unwrap_or(0),
+                        cx,
+                    );
+                } else {
+                    crate::feedback::error(e.clone(), cx);
+                }
                 self.notice = crate::locale::message(cx, &e).to_string();
             }
             Ok(Reply::Page {
@@ -878,13 +957,17 @@ impl TableView {
                 self.notice = String::new();
             }
             Ok(Reply::Executed) => {
-                self.notice = if self.committing {
+                self.notice = if self.committing
+                    && self.target.kind != turbodbn_services::DatabaseKind::Redis
+                {
                     crate::locale::tr(
                         cx,
                         "grid.commit.saved",
                         &[("count", &self.changes.len().to_string())],
                     )
                     .to_string()
+                } else if self.target.kind == turbodbn_services::DatabaseKind::Redis {
+                    t(cx, "redis.write_applied").to_string()
                 } else {
                     t(cx, "dbwork.executed").to_string()
                 };
@@ -893,6 +976,9 @@ impl TableView {
                     if self.target.kind == turbodbn_services::DatabaseKind::Redis {
                         self.offset = 0;
                         self.redis_cursor = "0".into();
+                        if let Some(note) = &mut self.notebook {
+                            note.redis_pages.clear();
+                        }
                     }
                     self.committing = false;
                     self.changes.clear();
@@ -2111,6 +2197,25 @@ impl Focusable for TableView {
     }
 }
 impl Panel for TableView {
+    fn tab_category(&self, cx: &App) -> Option<SharedString> {
+        Some(t(
+            cx,
+            if self.target.mode == Mode::Grid {
+                "tabs.type.data"
+            } else {
+                "tabs.type.structure"
+            },
+        ))
+    }
+    fn close_tab_category(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let key = self.key.clone();
+        let mode = if self.target.mode == Mode::Grid {
+            crate::tabs::CloseMode::Data
+        } else {
+            crate::tabs::CloseMode::Structure
+        };
+        cx.defer(move |cx| crate::tabs::send(key, mode, cx));
+    }
     fn toolbar_buttons(
         &mut self,
         _: &mut Window,
@@ -2369,78 +2474,99 @@ impl TableView {
                 .gap_2()
                 .p_2()
                 .on_key_down(cx.listener(Self::grid_key))
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .child(format!("KEY: {}", self.target.object.name)),
-                        )
-                        .child(
-                            Button::new("redis-copy-key")
-                                .ghost()
-                                .icon(IconName::Copy)
-                                .tooltip(t(cx, "redis.copy_key"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        this.target.object.name.clone(),
-                                    ));
-                                    crate::feedback::success(t(cx, "feedback.copied"), cx);
-                                })),
-                        ),
-                )
+                .when(self.notebook.is_none(), |body| {
+                    body.child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .child(format!("KEY: {}", self.target.object.name)),
+                            )
+                            .child(
+                                Button::new("redis-copy-key")
+                                    .ghost()
+                                    .icon(IconName::Copy)
+                                    .tooltip(t(cx, "redis.copy_key"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            this.target.object.name.clone(),
+                                        ));
+                                        crate::feedback::success(t(cx, "feedback.copied"), cx);
+                                    })),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .h_flex()
                         .gap_2()
                         .text_sm()
-                        .child(div().flex_1().child(self.redis_kind.clone()))
-                        .child(self.redis_ttl_label(cx)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_flex()
+                                .gap_2()
+                                .child(self.redis_kind.clone())
+                                .when(self.notebook.as_ref().is_some_and(|n| n.stale), |v| {
+                                    v.child(t(cx, "redis.note.result_stale"))
+                                }),
+                        )
+                        .child(self.redis_ttl_label(cx))
+                        .child(
+                            Button::new("edit-expiry")
+                                .ghost()
+                                .icon(IconName::Settings2)
+                                .tooltip(t(
+                                    cx,
+                                    if self.notebook.as_ref().is_some_and(|n| {
+                                        n.source.redis.as_ref().is_some_and(|m| m.deadline == -3)
+                                    }) {
+                                        "redis.note.expiry_guard"
+                                    } else {
+                                        "redis.ttl.edit"
+                                    },
+                                ))
+                                .disabled(
+                                    self.busy
+                                        || self.redis_ttl == -2
+                                        || !self.redis_note_allowed("update", cx)
+                                        || self.notebook.as_ref().is_some_and(|n| {
+                                            n.source
+                                                .redis
+                                                .as_ref()
+                                                .is_some_and(|m| m.deadline == -3)
+                                        }),
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.redis_expiry(window, cx)
+                                    }),
+                                ),
+                        )
+                        .when(self.notebook.is_some(), |bar| {
+                            bar.child(
+                                Button::new("redis-note-refresh-ttl")
+                                    .ghost()
+                                    .icon(crate::assets::refresh_icon())
+                                    .tooltip(t(cx, "dbwork.refresh"))
+                                    .disabled(self.busy || !self.redis_note_allowed("select", cx))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.offset = 0;
+                                        this.redis_cursor = "0".into();
+                                        if let Some(note) = &mut this.notebook {
+                                            note.redis_pages.clear();
+                                        }
+                                        this.load(cx);
+                                    })),
+                            )
+                        }),
                 )
                 .child(div().flex_1().min_h_0().child(self.result_content(cx)))
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .child(self.document_controls(cx))
-                        .child(self.redis_actions(cx))
-                        .child(
-                            Button::new("redis-refresh")
-                                .icon(crate::assets::refresh_icon())
-                                .label(t(cx, "dbwork.refresh"))
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.offset = 0;
-                                    this.redis_cursor = "0".into();
-                                    this.load(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("redis-more")
-                                .icon(IconName::ChevronRight)
-                                .label(t(cx, "redis.next"))
-                                .disabled(self.busy || !self.more)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.offset += 100;
-                                    this.load(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("redis-copy")
-                                .icon(IconName::Copy)
-                                .label(t(cx, "dbwork.copy"))
-                                .disabled(self.sql.is_empty())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        this.sql.clone(),
-                                    ));
-                                })),
-                        ),
-                )
+                .child(self.redis_footer(cx))
                 .into_any_element();
         }
         let mut body = div()

@@ -4,6 +4,16 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+- Verified with 513 passing workspace tests (one ignored), Clippy, isolated Redis 5.0 protocol checks and Windows native-window value/TTL edits, guarded deletion and conflict details. Real Redis clusters, business servers and end-to-end upgrade installation remain unverified.
+
+- Show Redis type/TTL attributes in Note results and per-Key TTL for MGET. Gate confirmed value/member/expiry edits by Note mode and whole-Key deletion by Admin; use original-value, expiry-deadline and bounded content snapshots, reject stale writes, and keep the result toolbar scrollable in narrow panes.
+
+- Automatically group crowded center tabs by Notes, Data/Redis Keys and Structure/ER/Indexes with collapsible category headers and guarded group closing. Keep the current page separate in the overflow menu and browse/search other pages by category.
+
+- Add day-aware Redis TTL display and confirmed expiry editing with common presets. Enable bounded read-only Redis commands in Note cells, typed Key query generation, cursor/range paging and safe binary display.
+
+- Skip setup language and wizard choices during managed Windows upgrades; retain prior installation settings for manually confirmed upgrades. Refresh release metadata when opening updates, before downloads and before installation, with an explicit choice when a downloaded package has been superseded.
+
 ## [0.1.15] - 2026-12-03
 
 - Verified with 510 passing workspace tests, Clippy, isolated MySQL 8.0 transfers without external clients, and Windows native-window schema preview/authorization/execution and redacted error details. Complex primary/unique/foreign-key migrations and real business servers remain outside this validation.

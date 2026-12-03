@@ -104,7 +104,128 @@ impl UpdateView {
             }
         }));
     }
-    pub fn open(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.check(false, window, cx);
+    }
+    fn install_checked(&mut self, download: Download, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checking || self.downloading {
+            return;
+        }
+        self.checking = true;
+        let restart = self.restart;
+        let work = cx
+            .background_executor()
+            .spawn(async { service::latest(env!("CARGO_PKG_VERSION")) });
+        self.task = Some(cx.spawn_in(window, async move |owner, cx| {
+            let result = work.await;
+            let _ = owner.update_in(cx, |this, window, cx| {
+                this.checking = false;
+                match result {
+                    Ok(Check::Available(release))
+                        if service::installer_version(
+                            download
+                                .path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or_default(),
+                        ) == service::installer_version(&format!(
+                            "TurboDBNote-{}-windows-x64-setup.exe",
+                            release.tag_name
+                        )) =>
+                    {
+                        window.close_dialog(cx);
+                        cx.emit(Install(download, restart));
+                    }
+                    Ok(Check::Available(release)) => {
+                        this.release = Some(release);
+                        let owner = cx.entity().downgrade();
+                        window.open_dialog(cx, move |dialog, _, cx| {
+                            let install_owner = owner.clone();
+                            let download_owner = owner.clone();
+                            let package = download.clone();
+                            dialog
+                                .title(t(cx, "updates.title"))
+                                .child(t(cx, "updates.newer_downloaded"))
+                                .child(
+                                    crate::feedback::actions()
+                                        .child(crate::feedback::close_button(cx))
+                                        .child(
+                                            Button::new("install-downloaded")
+                                                .label(t(cx, "updates.install_downloaded"))
+                                                .on_click(move |_, window, cx| {
+                                                    window.close_dialog(cx);
+                                                    let _ = install_owner.update(cx, |_, cx| {
+                                                        window.close_dialog(cx);
+                                                        cx.emit(Install(package.clone(), restart));
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("download-newest")
+                                                .primary()
+                                                .label(t(cx, "updates.download_newest"))
+                                                .on_click(move |_, window, cx| {
+                                                    window.close_dialog(cx);
+                                                    let _ =
+                                                        download_owner.update(cx, |this, cx| {
+                                                            this.download = None;
+                                                            this.start_download(window, cx);
+                                                        });
+                                                }),
+                                        ),
+                                )
+                        });
+                    }
+                    Ok(_) => {
+                        this.status = t(cx, "updates.error.version_invalid");
+                        crate::feedback::error(this.status.clone(), cx);
+                    }
+                    Err(error) => {
+                        this.status = t(cx, "updates.recheck_failed");
+                        let detail = format!(
+                            "Message: {}\nStage: update-install-recheck\nApp: {}\nDiagnostic: {}",
+                            this.status,
+                            env!("CARGO_PKG_VERSION"),
+                            error
+                        );
+                        crate::feedback::action_error(
+                            this.status.clone(),
+                            t(cx, "export.error.details"),
+                            move |window, cx| {
+                                let detail = detail.clone();
+                                window.open_dialog(cx, move |dialog, _, cx| {
+                                    let copy = detail.clone();
+                                    dialog
+                                        .title(t(cx, "export.error.details"))
+                                        .child(detail.clone())
+                                        .child(
+                                            crate::feedback::actions()
+                                                .child(crate::feedback::close_button(cx))
+                                                .child(
+                                                    Button::new("copy-update-detail")
+                                                        .icon(IconName::Copy)
+                                                        .label(t(cx, "feedback.copy"))
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    copy.clone(),
+                                                                ),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                });
+                            },
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+    fn show(&self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity();
         window.open_dialog(cx, move |dialog, _, cx| {
             dialog
@@ -153,7 +274,7 @@ impl UpdateView {
     pub fn check(&mut self, automatic: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.checking || self.downloading {
             if !automatic {
-                self.open(window, cx);
+                self.show(window, cx);
             }
             return;
         }
@@ -161,7 +282,7 @@ impl UpdateView {
         turbodbn_diagnostics::track(turbodbn_diagnostics::Event::UpdateChecked);
         self.status = t(cx, "common.status.loading");
         if !automatic {
-            self.open(window, cx);
+            self.show(window, cx);
         }
         let id = uuid::Uuid::new_v4();
         let started = Instant::now();
@@ -316,6 +437,18 @@ impl UpdateView {
         self.log(id, Phase::Started, started, 0, "-", cx);
         let (sender, receiver) = async_channel::bounded(4);
         let work = cx.background_executor().spawn(async move {
+            // Revalidate at download time: a long-lived notification must not pin an old release.
+            let release = match service::latest(env!("CARGO_PKG_VERSION")) {
+                Ok(Check::Available(latest)) => latest,
+                Ok(_) => {
+                    drop(sender);
+                    return (release, Err("updates.error.version_invalid".into()));
+                }
+                Err(error) => {
+                    drop(sender);
+                    return (release, Err(error));
+                }
+            };
             let result = dirs::cache_dir()
                 .ok_or_else(|| "updates.error.disk".to_string())
                 .and_then(|root| {
@@ -330,7 +463,7 @@ impl UpdateView {
                     )
                 });
             drop(sender);
-            result
+            (release, result)
         });
         self.task = Some(cx.spawn_in(window, async move |owner, cx| {
             while let Ok(progress) = receiver.recv().await {
@@ -362,12 +495,13 @@ impl UpdateView {
                     return;
                 }
             }
-            let result = work.await;
+            let (release, result) = work.await;
             let _ = owner.update_in(cx, |this, window, cx| {
                 this.downloading = false;
                 let bytes = this.progress.map_or(0, |progress| progress.bytes);
                 match result {
                     Ok(download) => {
+                        this.release = Some(release);
                         this.log(id, Phase::Succeeded, started, download.bytes, "-", cx);
                         this.download = Some(download);
                         this.status = t(cx, "updates.status.ready");
@@ -632,8 +766,7 @@ impl Render for UpdateView {
                                         ))
                                         .disabled(busy)
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            window.close_dialog(cx);
-                                            cx.emit(Install(download.clone(), this.restart));
+                                            this.install_checked(download.clone(), window, cx);
                                         })),
                                 )
                             },

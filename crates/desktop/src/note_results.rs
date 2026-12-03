@@ -10,17 +10,18 @@ use turbodbn_services::{
 use uuid::Uuid;
 
 pub(super) struct NotebookContext {
-    saved: SavedConnection,
+    pub(super) saved: SavedConnection,
     pub access_mode: turbodbn_services::access_mode::AccessMode,
-    plan: Plan,
+    pub(super) plan: Plan,
     confirmed: bool,
     pub source: GridSource,
+    pub(super) redis_pages: std::collections::BTreeMap<usize, String>,
     pub stale: bool,
     pub page_only: bool,
     pub compact: bool,
     show_details: bool,
-    ticket: Option<Uuid>,
-    started: std::time::Instant,
+    pub(super) ticket: Option<Uuid>,
+    pub(super) started: std::time::Instant,
     session: Option<Session>,
     task: Option<Task<()>>,
 }
@@ -141,6 +142,7 @@ impl TableView {
         let (saved, database) = binding;
         let (plan, confirmed, result) = execution;
         let meta = result.grid.unwrap_or(GridSource {
+            redis: None,
             object: None,
             schema: Schema::default(),
             editable: false,
@@ -172,12 +174,14 @@ impl TableView {
             cx,
         );
         this.options.page_size = 20;
+        this.elapsed_ms = result.elapsed_ms;
         this.notebook = Some(NotebookContext {
             saved,
             access_mode: Default::default(),
             plan: plan.clone(),
             confirmed,
             source: meta.clone(),
+            redis_pages: Default::default(),
             stale: false,
             page_only: false,
             compact: false,
@@ -187,6 +191,26 @@ impl TableView {
             session: None,
             task: None,
         });
+        if let Some(redis) = meta.redis.clone() {
+            let text = serde_json::to_string_pretty(&result.rows).ok();
+            this.schema = Some(meta.schema);
+            this.notebook.as_mut().unwrap().compact = true;
+            this.receive(
+                Ok(Reply::RedisValue(
+                    turbodbn_services::database::redis_value::ValuePage {
+                        rows: result.rows,
+                        kind: redis.kind,
+                        ttl: redis.ttl,
+                        cursor: redis.cursor,
+                        offset: result.offset,
+                        text,
+                        truncated: false,
+                    },
+                )),
+                cx,
+            );
+            return this;
+        }
         this.receive(
             Ok(Reply::GridPage {
                 rows: result.rows,
@@ -239,6 +263,7 @@ impl TableView {
             return;
         }
         note.stale = true;
+        self.redis_clock = None;
         self.sync_grid(cx);
     }
     pub(crate) fn cancel_result(&mut self, discard: bool, cx: &mut Context<Self>) {
@@ -247,7 +272,23 @@ impl TableView {
             self.note_log(id, crate::operation_log::Phase::Cancelled, None, cx);
             self.notice = t(cx, "notes.stopped").to_string();
             if self.committing {
-                crate::feedback::error(self.notice.clone(), cx);
+                if self.target.kind == turbodbn_services::DatabaseKind::Redis {
+                    self.notice = t(cx, "redis.note.write_unknown").to_string();
+                    crate::feedback::redis_failure(
+                        "redis.note.write_unknown",
+                        Some(id),
+                        self.notebook
+                            .as_ref()
+                            .map(|n| n.started.elapsed().as_millis() as u64)
+                            .unwrap_or(0),
+                        cx,
+                    );
+                    if let Some(note) = &mut self.notebook {
+                        note.stale = true;
+                    }
+                } else {
+                    crate::feedback::error(self.notice.clone(), cx);
+                }
             }
         }
         if let Some(note) = &mut self.notebook {
@@ -281,6 +322,7 @@ impl TableView {
         let mut record =
             crate::operation_log::Record::new(id, crate::operation_log::Kind::Query, phase);
         record.source = Some(self.target.connection);
+        record.command = self.committing;
         record.elapsed_ms = self
             .notebook
             .as_ref()
@@ -303,7 +345,18 @@ impl TableView {
                 .upgrade()
                 .is_some_and(|db| db.read(cx).connection_snapshot_current(&note.saved))
         {
-            self.receive(Err(t(cx, "notes.results_stale").to_string()), cx);
+            self.receive(
+                Err(t(
+                    cx,
+                    if self.target.kind == turbodbn_services::DatabaseKind::Redis {
+                        "redis.note.result_stale"
+                    } else {
+                        "notes.results_stale"
+                    },
+                )
+                .to_string()),
+                cx,
+            );
             return;
         }
         let mut commands = vec![];
@@ -325,6 +378,8 @@ impl TableView {
                     });
                 }
             }
+            Action::RedisWrite(change) => commands.push(change.command()),
+            Action::RedisExpiry { .. } => commands.push("update"),
             Action::Count { .. } => commands.push("select"),
             _ => {}
         }
@@ -354,6 +409,12 @@ impl TableView {
             return;
         }
         let writes_allowed = match &action {
+            Action::RedisWrite(change) => note
+                .access_mode
+                .allows_note_effective(change.command(), policy.command_enabled(change.command())),
+            Action::RedisExpiry { .. } => note
+                .access_mode
+                .allows_note_effective("update", policy.command_enabled("update")),
             Action::Commit { changes, .. } => changes.iter().all(|change| {
                 let key = if change.original.is_none() {
                     "insert"
@@ -371,41 +432,112 @@ impl TableView {
             self.receive(Err(t(cx, "settings.sql_policy_blocked").to_string()), cx);
             return;
         }
-        let columns = self.rows.columns.clone();
-        let (action, confirmed, counting) = match action {
-            Action::GridPage { options, .. } => {
-                (GridAction::Page { options, columns }, note.confirmed, false)
-            }
-            Action::Count { filter, .. } => {
-                (GridAction::Count { filter, columns }, note.confirmed, true)
-            }
-            Action::Commit { ddl, changes, .. } if self.target.writable => (
-                GridAction::Commit {
-                    ddl,
-                    columns,
-                    changes,
-                },
-                true,
-                false,
-            ),
-            _ => {
-                self.receive(Err(t(cx, "grid.readonly").to_string()), cx);
-                return;
-            }
-        };
         let saved = note.saved.clone();
-        let request = Request {
-            database: self.target.database.clone(),
-            action: Action::NoteGrid {
-                plan: note.plan.clone(),
-                confirmed,
-                action,
-            },
+        let redis_write = matches!(&action, Action::RedisWrite(_) | Action::RedisExpiry { .. });
+        let (request, counting) = if self.target.kind == turbodbn_services::DatabaseKind::Redis {
+            let Some(meta) = note.source.redis.as_ref() else {
+                self.receive(Err("redis.note.invalid".into()), cx);
+                return;
+            };
+            let action = match action {
+                Action::RedisValue {
+                    cursor: _,
+                    offset,
+                    size,
+                    ..
+                } => {
+                    let mut plan = note.plan.clone();
+                    if offset > 0
+                        && turbodbn_services::database::redis_value::read_command(&plan.sql)
+                            .is_ok_and(|a| a[0].ends_with("SCAN"))
+                    {
+                        let Some(sql) = note.redis_pages.get(&offset) else {
+                            self.receive(Err("redis.note.invalid".into()), cx);
+                            return;
+                        };
+                        plan.sql = sql.clone();
+                    }
+                    Action::NoteExecute {
+                        plan,
+                        confirmed: false,
+                        offset,
+                        page_size: size,
+                    }
+                }
+                Action::RedisWrite(mut change) if change.key == meta.key => {
+                    if change.delete {
+                        if meta.fingerprint.is_none() {
+                            self.receive(Err("redis.note.snapshot_required".into()), cx);
+                            return;
+                        }
+                        change.delete_fingerprint = meta.fingerprint.clone();
+                    }
+                    Action::RedisWrite(change)
+                }
+                Action::RedisExpiry {
+                    key,
+                    seconds,
+                    confirmed,
+                    ..
+                } if key == meta.key && confirmed && meta.deadline >= -1 => Action::RedisExpiry {
+                    key,
+                    seconds,
+                    confirmed,
+                    expected_deadline: Some(meta.deadline),
+                    expected_kind: Some(meta.kind.clone()),
+                },
+                _ => {
+                    self.receive(Err("redis.note.invalid".into()), cx);
+                    return;
+                }
+            };
+            (
+                Request {
+                    database: self.target.database.clone(),
+                    action,
+                },
+                false,
+            )
+        } else {
+            let columns = self.rows.columns.clone();
+            let (action, confirmed, counting) = match action {
+                Action::GridPage { options, .. } => {
+                    (GridAction::Page { options, columns }, note.confirmed, false)
+                }
+                Action::Count { filter, .. } => {
+                    (GridAction::Count { filter, columns }, note.confirmed, true)
+                }
+                Action::Commit { ddl, changes, .. } if self.target.writable => (
+                    GridAction::Commit {
+                        ddl,
+                        columns,
+                        changes,
+                    },
+                    true,
+                    false,
+                ),
+                _ => {
+                    self.receive(Err(t(cx, "grid.readonly").to_string()), cx);
+                    return;
+                }
+            };
+            let request = Request {
+                database: self.target.database.clone(),
+                action: Action::NoteGrid {
+                    plan: note.plan.clone(),
+                    confirmed,
+                    action,
+                },
+            };
+            (request, counting)
         };
         let id = Uuid::new_v4();
         let note = self.notebook.as_mut().unwrap();
         note.ticket = Some(id);
         note.started = std::time::Instant::now();
+        if self.target.kind == turbodbn_services::DatabaseKind::Redis {
+            self.committing = redis_write;
+        }
         self.busy = true;
         self.counting = counting;
         self.note_log(id, crate::operation_log::Phase::Started, None, cx);
@@ -414,6 +546,12 @@ impl TableView {
         let endpoint = cx
             .background_executor()
             .spawn(async move { resolve.endpoint(database) });
+        let deleted = match &request.action {
+            Action::RedisWrite(change) if change.delete => Some(change.key.clone()),
+            _ => None,
+        };
+        let refresh_stats =
+            deleted.is_some() || matches!(&request.action, Action::RedisExpiry { .. });
         let task = cx.spawn(async move |view, cx| {
             let result = async {
                 let endpoint = endpoint.await?;
@@ -432,6 +570,16 @@ impl TableView {
                                     db.read(cx).connection_snapshot_current(&saved)
                                 }) {
                                     return Err(t(cx, "notes.results_stale").to_string());
+                                }
+                                if this.target.kind == turbodbn_services::DatabaseKind::Redis {
+                                    let required = match &request.action {
+                                        Action::RedisWrite(change) => change.command(),
+                                        Action::RedisExpiry { .. } => "update",
+                                        _ => "select",
+                                    };
+                                    if !this.redis_note_allowed(required, cx) {
+                                        return Err("redis.note.mode_blocked".into());
+                                    }
                                 }
                                 this.notebook
                                     .as_ref()
@@ -475,12 +623,38 @@ impl TableView {
                 );
                 if let Some(note) = &mut this.notebook {
                     note.session = None;
-                    note.ticket = None;
                 }
                 let current = this
                     .source
                     .upgrade()
                     .is_some_and(|db| db.read(cx).connection_snapshot_current(&saved));
+                if current && refresh_stats && matches!(&result, Ok(Reply::Executed)) {
+                    let source = this.source.clone();
+                    let connection = this.target.connection;
+                    let generation = this.target.generation;
+                    let database = this.target.database.clone();
+                    let key = deleted.clone();
+                    cx.defer(move |cx| {
+                        let _ = source.update(cx, |db, cx| {
+                            db.redis_note_applied(
+                                connection,
+                                generation,
+                                &database,
+                                key.as_deref(),
+                                cx,
+                            )
+                        });
+                    });
+                }
+                if this.committing
+                    && result.is_err()
+                    && this.target.kind == turbodbn_services::DatabaseKind::Redis
+                {
+                    if let Some(note) = &mut this.notebook {
+                        note.stale = true;
+                    }
+                    this.redis_clock = None;
+                }
                 this.receive(
                     if current {
                         result
@@ -489,6 +663,9 @@ impl TableView {
                     },
                     cx,
                 );
+                if let Some(note) = &mut this.notebook {
+                    note.ticket = None;
+                }
             });
         });
         self.notebook.as_mut().unwrap().task = Some(task);

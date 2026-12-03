@@ -371,6 +371,9 @@ fn inspect(s: &Statement, kind: DatabaseKind) -> Result<Inspection, String> {
     Ok(info)
 }
 pub fn validate_script_statement(kind: DatabaseKind, sql: &str) -> Result<bool, String> {
+    if kind == DatabaseKind::Redis {
+        return super::redis_value::read_command(sql).map(|_| true);
+    }
     if kind == DatabaseKind::ClickHouse {
         return super::clickhouse_sql::classify(sql, "").map(|c| c.read);
     }
@@ -757,6 +760,9 @@ pub fn note_mode_allows(
     true
 }
 pub fn command_required(kind: DatabaseKind, sql: &str) -> Option<&'static str> {
+    if kind == DatabaseKind::Redis {
+        return super::redis_value::read_command(sql).ok().map(|_| "select");
+    }
     if kind == DatabaseKind::ClickHouse {
         return super::clickhouse_sql::classify(sql, "")
             .ok()

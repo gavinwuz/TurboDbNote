@@ -136,6 +136,7 @@ pub fn latest(current: &str) -> Result<Check, String> {
     let response = client
         .get(API)
         .header("Accept", "application/vnd.github+json")
+        .header("Cache-Control", "no-cache")
         .send()
         .map_err(|_| "updates.error.request")?;
     if response.status().as_u16() == 404 {
@@ -604,6 +605,11 @@ mod tests {
     }
     #[test]
     fn stable_version_comparison_and_untrusted_release() {
+        for current in ["0.1.1", "0.1.12", "0.1.13"] {
+            assert!(
+                matches!(parse_release(&release("v0.1.15"), current).unwrap(), Check::Available(r) if r.tag_name == "v0.1.15")
+            );
+        }
         assert!(matches!(
             parse_release(&release("v0.2.0"), "0.1.1").unwrap(),
             Check::Available(_)

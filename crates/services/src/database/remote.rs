@@ -555,11 +555,313 @@ impl RedisDatabase {
         match &op.kind {
             OperationKind::CopyDatabase { .. } => Err("当前数据库类型不支持直接复制数据库".into()),
             OperationKind::Workbench(request) => match &request.action {
+                super::workbench::Action::RedisExpiry {
+                    key,
+                    seconds,
+                    confirmed,
+                    expected_deadline,
+                    expected_kind,
+                } => {
+                    if !confirmed
+                        || !p.supports_mutation()
+                        || key.is_empty()
+                        || key.len() > 4096
+                        || seconds.is_some_and(|n| n == 0 || n > 315360000)
+                    {
+                        return Err("redis.write_invalid".into());
+                    }
+                    self.select(&request.database).await?;
+                    let result:i64=redis::cmd("EVAL").arg("if redis.replicate_commands then redis.replicate_commands() end if redis.call('EXISTS',KEYS[1])==0 then return 0 end if ARGV[2]~='' then local ttl=redis.call('PTTL',KEYS[1]) local deadline=tonumber(ARGV[2]) if deadline<0 then if ttl~=deadline then return 0 end else local now=redis.call('TIME') if ttl<0 or math.abs(tonumber(now[1])*1000+math.floor(tonumber(now[2])/1000)+ttl-deadline)>3 then return 0 end end end if ARGV[3]~='' and redis.call('TYPE',KEYS[1]).ok~=ARGV[3] then return 0 end if ARGV[1]=='persist' then redis.call('PERSIST',KEYS[1]) return 1 end return redis.call('EXPIRE',KEYS[1],ARGV[1])")
+                        .arg(1).arg(key).arg(seconds.map(|v|v.to_string()).unwrap_or_else(||"persist".into())).arg(expected_deadline.map(|v|v.to_string()).unwrap_or_default()).arg(expected_kind.as_deref().unwrap_or_default()).query_async(&mut self.connection).await.map_err(|_|"redis.write_failed")?;
+                    if result != 1 {
+                        return Err("redis.write_conflict".into());
+                    }
+                    Ok(OperationResult::Workbench(Box::new(
+                        super::workbench::Reply::Executed,
+                    )))
+                }
+                super::workbench::Action::NotePrepare { sql } => {
+                    super::redis_value::read_command(sql)?;
+                    Ok(OperationResult::Workbench(Box::new(
+                        super::workbench::Reply::NotePrepared(super::notebook_query::Plan {
+                            sql: sql.clone(),
+                            read_only: true,
+                            confirm: false,
+                            guards: vec![],
+                        }),
+                    )))
+                }
+                super::workbench::Action::NoteExecute {
+                    plan,
+                    offset,
+                    page_size,
+                    ..
+                } => {
+                    let args = super::redis_value::read_command(&plan.sql)?;
+                    if !plan.read_only || plan.confirm || !plan.guards.is_empty() {
+                        return Err("redis.note.invalid".into());
+                    }
+                    self.select(&request.database).await?;
+                    let started = std::time::Instant::now();
+                    let size = (*page_size).clamp(1, 200);
+                    // Read bytes and cardinality in Lua before transferring a bounded response.
+                    let script = r#"
+local cmd=ARGV[1]
+local a={}
+for i=2,#ARGV-2 do a[#a+1]=ARGV[i] end
+local offset=tonumber(ARGV[#ARGV-1])
+local size=tonumber(ARGV[#ARGV])
+local used=0
+local function bounded(v)
+ if v==false or v==nil then return false end
+ if type(v)=='table' then if v.ok then return bounded(v.ok) end local out={} for i,x in ipairs(v) do if i>2000 then error('RESULT_LIMIT') end out[i]=bounded(x) end return out end
+ if type(v)=='number' then return tostring(v) end
+ if #v+used>65536 then error('RESULT_LIMIT') end
+ used=used+#v return v
+end
+if cmd=='GET' then if redis.call('STRLEN',a[1])>65536 then error('RESULT_LIMIT') end
+elseif cmd=='HGET' then if redis.call('HSTRLEN',a[1],a[2])>65536 then error('RESULT_LIMIT') end
+elseif cmd=='MGET' then for _,k in ipairs(a) do local ty=redis.pcall('TYPE',k).ok if ty=='string' or not ty then if redis.call('STRLEN',k)>65536 then error('RESULT_LIMIT') end end end
+elseif cmd=='HSCAN' or cmd=='SSCAN' or cmd=='ZSCAN' then a[#a+1]='COUNT' a[#a+1]=tostring(size)
+elseif cmd=='LRANGE' or cmd=='ZRANGE' then
+ local first=tonumber(a[2])+offset
+ local last=math.min(tonumber(a[3]),first+size)
+ a[2]=tostring(first) a[3]=tostring(last)
+end
+local kind,ttl,deadline='multi',-2,-2
+if cmd~='MGET' then
+kind=redis.pcall('TYPE',a[1]).ok or 'unknown'
+ttl=redis.pcall('TTL',a[1]) if type(ttl)~='number' then ttl=-3 end
+local pttl=redis.pcall('PTTL',a[1]) if type(pttl)~='number' then pttl=-3 end
+deadline=pttl
+if pttl>=0 then local now=redis.pcall('TIME') local current=redis.pcall('PTTL',a[1]) if now[1] and now[2] and type(current)=='number' and current>=0 then deadline=tonumber(now[1])*1000+math.floor(tonumber(now[2])/1000)+current else deadline=-3 end end
+if ttl==-3 and pttl~=-3 then ttl=pttl<0 and pttl or math.floor(pttl/1000) end
+end
+local result=bounded(redis.call(cmd,unpack(a)))
+if cmd=='MGET' then
+ local rows={}
+ for i,k in ipairs(a) do local ty=redis.pcall('TYPE',k) local ttl=redis.pcall('TTL',k) rows[i]={k,ty.ok or 'unknown',type(ttl)=='number' and tostring(ttl) or '-3',result[i]} end
+ return {'multi',-2,-2,false,rows}
+end
+local fingerprint=snapshot(a[1],kind)
+return {kind,ttl,deadline,fingerprint,result}
+"#;
+                    let mut command = redis::cmd("EVAL");
+                    command.arg(super::redis_value::with_snapshot(script));
+                    let keys = if args[0] == "MGET" {
+                        &args[1..]
+                    } else {
+                        &args[1..2]
+                    };
+                    command.arg(keys.len());
+                    for key in keys {
+                        command.arg(key);
+                    }
+                    for a in &args {
+                        command.arg(a);
+                    }
+                    command.arg(*offset).arg(size);
+                    let envelope: redis::Value = command
+                        .query_async(&mut self.connection)
+                        .await
+                        .map_err(|_| "redis.note.failed")?;
+                    let redis::Value::Array(mut envelope) = envelope else {
+                        return Err("redis.note.failed".into());
+                    };
+                    if envelope.len() != 5 {
+                        return Err("redis.note.failed".into());
+                    }
+                    let value = envelope.pop().unwrap();
+                    let fingerprint = match envelope.pop().unwrap() {
+                        redis::Value::BulkString(b) => String::from_utf8(b).ok(),
+                        _ => None,
+                    };
+                    let deadline = match envelope.pop().unwrap() {
+                        redis::Value::Int(n) => n,
+                        _ => -2,
+                    };
+                    let ttl = match envelope.pop().unwrap() {
+                        redis::Value::Int(n) => n,
+                        _ => -2,
+                    };
+                    let kind = match envelope.pop().unwrap() {
+                        redis::Value::BulkString(b) => String::from_utf8(b).unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    fn flatten(v: redis::Value, out: &mut Vec<Option<String>>) {
+                        match v {
+                            redis::Value::Nil => out.push(None),
+                            redis::Value::BulkString(b) => {
+                                out.push(Some(super::redis_value::display(&b)))
+                            }
+                            redis::Value::Array(values) => {
+                                for v in values {
+                                    flatten(v, out)
+                                }
+                            }
+                            redis::Value::Int(n) => out.push(Some(n.to_string())),
+                            redis::Value::SimpleString(s) => out.push(Some(s)),
+                            _ => out.push(Some("(unsupported reply)".into())),
+                        }
+                    }
+                    let mut values = vec![];
+                    flatten(value, &mut values);
+                    let scan = args[0].ends_with("SCAN");
+                    let mut rows = super::workbench::Rows {
+                        columns: vec!["value".into()],
+                        values: vec![],
+                    };
+                    if scan {
+                        let cursor = values.first().cloned().flatten();
+                        if args[0] == "HSCAN" || args[0] == "ZSCAN" {
+                            rows.columns = vec![
+                                "cursor".into(),
+                                if args[0] == "HSCAN" {
+                                    "field"
+                                } else {
+                                    "member"
+                                }
+                                .into(),
+                                if args[0] == "HSCAN" { "value" } else { "score" }.into(),
+                            ];
+                            for pair in values[1..].chunks(2) {
+                                rows.values.push(vec![
+                                    cursor.clone(),
+                                    pair.first().cloned().flatten(),
+                                    pair.get(1).cloned().flatten(),
+                                ]);
+                            }
+                        } else {
+                            rows.columns = vec!["cursor".into(), "member".into()];
+                            for v in values.into_iter().skip(1) {
+                                rows.values.push(vec![cursor.clone(), v]);
+                            }
+                        }
+                        if rows.values.is_empty() {
+                            let mut empty = vec![None; rows.columns.len()];
+                            empty[0] = cursor;
+                            rows.values.push(empty);
+                        }
+                    } else {
+                        for v in values {
+                            rows.values.push(vec![v]);
+                        }
+                    }
+                    let next_cursor = if scan {
+                        rows.values
+                            .first()
+                            .and_then(|r| r.first())
+                            .and_then(Clone::clone)
+                            .filter(|v| v != "0")
+                    } else {
+                        None
+                    };
+                    let more = next_cursor.is_some()
+                        || (!scan
+                            && ["LRANGE", "ZRANGE"].contains(&args[0].as_str())
+                            && rows.values.len() > size);
+                    if more && !scan {
+                        rows.values.truncate(size);
+                    }
+                    let grid = if args[0] == "MGET" {
+                        rows.columns =
+                            vec!["key".into(), "type".into(), "ttl".into(), "value".into()];
+                        rows.values = rows
+                            .values
+                            .into_iter()
+                            .flat_map(|r| r.into_iter())
+                            .collect::<Vec<_>>()
+                            .chunks(4)
+                            .map(|r| r.to_vec())
+                            .collect();
+                        None
+                    } else {
+                        let cursor = if scan {
+                            rows.values
+                                .first()
+                                .and_then(|r| r.first())
+                                .and_then(Clone::clone)
+                                .filter(|v| v != "0")
+                        } else if more {
+                            Some("range".into())
+                        } else {
+                            None
+                        };
+                        if scan {
+                            rows.columns.remove(0);
+                            for row in &mut rows.values {
+                                row.remove(0);
+                            }
+                            rows.values.retain(|row| row.iter().any(Option::is_some));
+                        }
+                        if args[0] == "HGET" || args[0] == "ZSCORE" || args[0] == "LINDEX" {
+                            rows.columns = if args[0] == "HGET" {
+                                vec!["field".into(), "value".into()]
+                            } else if args[0] == "ZSCORE" {
+                                vec!["member".into(), "score".into()]
+                            } else {
+                                vec!["index".into(), "value".into()]
+                            };
+                            for row in &mut rows.values {
+                                row.insert(0, Some(args[2].clone()));
+                            }
+                        } else if args[0] == "LRANGE" {
+                            rows.columns = vec!["index".into(), "value".into()];
+                            let first = args[2].parse::<usize>().unwrap_or(0) + offset;
+                            for (i, row) in rows.values.iter_mut().enumerate() {
+                                row.insert(0, Some((first + i).to_string()));
+                            }
+                        }
+                        let editable = [
+                            "GET", "HGET", "HSCAN", "SSCAN", "ZSCAN", "LRANGE", "LINDEX", "ZSCORE",
+                        ]
+                        .contains(&args[0].as_str())
+                            && kind != "none"
+                            && kind != "unknown";
+                        let key = args[1].as_bytes().to_vec();
+                        let hex = key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                        Some(super::notebook_query::GridSource {
+                            redis: Some(Box::new(super::redis_value::NoteMeta {
+                                key,
+                                kind: kind.clone(),
+                                ttl,
+                                deadline,
+                                fingerprint,
+                                cursor,
+                                editable,
+                            })),
+                            object: Some(super::workbench::Object {
+                                schema: hex.clone(),
+                                name: args[1].clone(),
+                                kind: "redis-key".into(),
+                                parent: hex,
+                                comment: String::new(),
+                            }),
+                            schema: super::workbench::Schema::default(),
+                            editable,
+                            complete_row: true,
+                        })
+                    };
+                    Ok(OperationResult::Workbench(Box::new(
+                        super::workbench::Reply::NoteResult(super::notebook_query::ResultPage {
+                            execution: None,
+                            affected_rows: None,
+                            grid,
+                            rows,
+                            more,
+                            offset: *offset,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            read_only: true,
+                        }),
+                    )))
+                }
                 super::workbench::Action::RedisWrite(change) => {
                     change.validate()?;
                     self.select(&request.database).await?;
                     let applied: i64 = redis::cmd("EVAL")
-                        .arg(super::redis_value::WRITE_VALUE)
+                        .arg(super::redis_value::with_snapshot(
+                            super::redis_value::WRITE_VALUE,
+                        ))
                         .arg(1)
                         .arg(&change.key)
                         .arg(&change.kind)
@@ -568,6 +870,7 @@ impl RedisDatabase {
                         .arg(change.expected.as_deref().unwrap_or_default())
                         .arg(if change.expected.is_some() { "1" } else { "0" })
                         .arg(&change.value)
+                        .arg(change.delete_fingerprint.as_deref().unwrap_or_default())
                         .query_async(&mut self.connection)
                         .await
                         .map_err(|_| "redis.write_failed")?;

@@ -2,6 +2,17 @@ use super::workbench::Rows;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NoteMeta {
+    pub key: Vec<u8>,
+    pub kind: String,
+    pub ttl: i64,
+    pub deadline: i64,
+    pub fingerprint: Option<String>,
+    pub cursor: Option<String>,
+    pub editable: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ValuePage {
     pub rows: Rows,
     pub kind: String,
@@ -20,9 +31,26 @@ pub struct Mutation {
     pub expected: Option<String>,
     pub value: String,
     pub delete: bool,
+    #[serde(default)]
+    pub delete_fingerprint: Option<String>,
 }
 impl Mutation {
+    pub fn command(&self) -> &'static str {
+        if self.delete {
+            "delete"
+        } else if self.expected.is_none() {
+            "insert"
+        } else {
+            "update"
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if self.delete_fingerprint.as_ref().is_some_and(|v| {
+            !self.delete || v.len() != 40 || !v.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            return Err("redis.write_invalid".into());
+        }
         if self.key.is_empty()
             || self.key.len() > 4096
             || self.member.len() > 65536
@@ -42,12 +70,34 @@ impl Mutation {
     }
 }
 
+// Exact, bounded snapshot for optimistic deletion. No DUMP of large or unsupported types.
+const SNAPSHOT: &str = r#"
+local function snapshot(key,kind)
+ local command=({hash='HLEN',list='LLEN',set='SCARD',zset='ZCARD'})[kind]
+ if kind~='string' and not command then return false end
+ if command then local n=redis.pcall(command,key) if type(n)~='number' or n>1000 then return false end end
+ local memory=redis.pcall('MEMORY','USAGE',key,'SAMPLES',0)
+ if type(memory)~='number' or memory>65536 then return false end
+ local dump=redis.pcall('DUMP',key)
+ if type(dump)~='string' or #dump>65536 then return false end
+ return redis.sha1hex(dump)
+end
+"#;
+pub fn with_snapshot(body: &str) -> String {
+    format!("{SNAPSHOT}\n{body}")
+}
+
 /// Atomic compare/write. String replacement preserves its remaining expiry, including Redis 5.
 pub const WRITE_VALUE: &str = r#"
 local key=KEYS[1]
 local kind=redis.call('TYPE',key).ok
 if kind~=ARGV[1] then return 0 end
-if ARGV[2]=='delete' then redis.call('DEL',key) return 1 end
+if ARGV[2]=='delete' then
+  if ARGV[7] and ARGV[7]~='' then
+    if snapshot(key,kind)~=ARGV[7] then return 0 end
+  end
+  redis.call('DEL',key) return 1
+end
 local member=ARGV[3]
 local expected=ARGV[4]
 local has=ARGV[5]=='1'
@@ -150,5 +200,142 @@ mod tests {
         assert_eq!(display(&[0, 255]), "hex:00ff");
         assert!(READ_PAGE.contains("GETRANGE"));
         assert!(!READ_PAGE.contains("redis.call('SET'"));
+    }
+}
+
+/// Parse one bounded Redis read command; SQL quoting and command pipelines are not accepted.
+pub fn read_command(text: &str) -> Result<Vec<String>, String> {
+    if text.len() > 16384 {
+        return Err("redis.note.invalid".into());
+    }
+    let mut args = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut started = false;
+    for c in text.trim().chars() {
+        if escaped {
+            word.push(match c {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                '\\' => '\\',
+                '"' => '"',
+                '\'' => '\'',
+                _ => return Err("redis.note.invalid".into()),
+            });
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            started = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else {
+                word.push(c);
+            }
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            started = true;
+        } else if c.is_whitespace() {
+            if started {
+                args.push(std::mem::take(&mut word));
+                started = false;
+            }
+        } else if c == '`' || c == ';' {
+            return Err("redis.note.invalid".into());
+        } else {
+            word.push(c);
+            started = true;
+        }
+    }
+    if quote.is_some() || escaped {
+        return Err("redis.note.invalid".into());
+    }
+    if started {
+        args.push(word);
+    }
+    if args.is_empty() || args.len() > 65 {
+        return Err("redis.note.invalid".into());
+    }
+    args[0] = args[0].to_ascii_uppercase();
+    let valid = match args[0].as_str() {
+        "GET" | "TYPE" | "TTL" | "PTTL" | "EXISTS" | "HLEN" | "LLEN" | "SCARD" | "ZCARD" => {
+            args.len() == 2
+        }
+        "MGET" => args.len() >= 2,
+        "HGET" | "ZSCORE" | "SISMEMBER" | "LINDEX" => args.len() == 3,
+        "HSCAN" | "SSCAN" | "ZSCAN" => args.len() == 3 && args[2].parse::<u64>().is_ok(),
+        "LRANGE" | "ZRANGE" => {
+            args.len() == 4
+                && args[2].parse::<u64>().is_ok()
+                && args[3].parse::<u64>().is_ok_and(|end| {
+                    args[2]
+                        .parse::<u64>()
+                        .is_ok_and(|start| end >= start && end - start < 200)
+                })
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err("redis.note.invalid".into());
+    }
+    Ok(args)
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+    #[test]
+    fn bounded_reads_and_quoting() {
+        assert_eq!(read_command("GET \"a b\"").unwrap(), vec!["GET", "a b"]);
+        for sql in [
+            "SET k v",
+            "KEYS *",
+            "GET `k`",
+            "GET k; DEL k",
+            "LRANGE k 0 -1",
+            "LRANGE k 0 200",
+            "EVAL x 0",
+        ] {
+            assert!(read_command(sql).is_err(), "{sql}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod mutation_permissions {
+    use super::*;
+    use crate::access_mode::AccessMode;
+    #[test]
+    fn note_modes_do_not_promote_mutations_or_override_global_limits() {
+        let mut change = Mutation {
+            key: b"key".to_vec(),
+            kind: "string".into(),
+            member: String::new(),
+            expected: Some("old".into()),
+            value: "new".into(),
+            delete: false,
+            delete_fingerprint: None,
+        };
+        for (expected, delete, command) in [
+            (Some("old".into()), false, "update"),
+            (None, false, "insert"),
+            (None, true, "delete"),
+        ] {
+            change.expected = expected;
+            change.delete = delete;
+            assert_eq!(change.command(), command);
+            assert!(!AccessMode::ReadOnly.allows_note(change.command()));
+            assert_eq!(AccessMode::ReadWrite.allows_note(change.command()), !delete);
+            assert!(AccessMode::Admin.allows_note(change.command()));
+            assert!(!AccessMode::Admin.allows_note_effective(change.command(), false));
+        }
     }
 }

@@ -132,6 +132,7 @@ pub struct CellView {
     snapshot: Option<SavedConnection>,
     last_revision: u64,
     executed_sql: Option<String>,
+    redis_pages: std::collections::BTreeMap<usize, String>,
     last_offset: usize,
     more: bool,
     elapsed: u64,
@@ -576,6 +577,7 @@ impl CellView {
             snapshot: None,
             last_revision: 0,
             executed_sql: None,
+            redis_pages: Default::default(),
             last_offset: 0,
             more: false,
             elapsed: 0,
@@ -1626,6 +1628,7 @@ impl CellView {
                 | DatabaseKind::PostgreSql
                 | DatabaseKind::Sqlite
                 | DatabaseKind::ClickHouse
+                | DatabaseKind::Redis
         ) {
             return Err(crate::locale::tr(
                 cx,
@@ -1689,7 +1692,14 @@ impl CellView {
                 return;
             }
         };
-        let sql = if offset > 0 {
+        let redis_scan = saved.profile.kind == DatabaseKind::Redis
+            && self.executed_sql.as_ref().is_some_and(|s| {
+                turbodbn_services::database::redis_value::read_command(s)
+                    .is_ok_and(|a| a[0].ends_with("SCAN"))
+            });
+        let sql = if offset > 0 && redis_scan {
+            self.redis_pages.get(&offset).cloned()
+        } else if offset > 0 {
             self.executed_sql.clone()
         } else {
             self.execution_sql(false, window, cx)
@@ -1698,6 +1708,8 @@ impl CellView {
             return;
         };
         if offset == 0 {
+            self.redis_pages.clear();
+            self.redis_pages.insert(0, sql.clone());
             self.batch_view = None;
             self.batch_subscription = None;
             self.executed_sql = Some(sql.clone());
@@ -1931,11 +1943,28 @@ impl CellView {
                                                 )
                                             });
                                         }
-                                        Reply::NoteResult(result) => {
+                                        Reply::NoteResult(mut result) => {
+                                            if saved.profile.kind==DatabaseKind::Redis && result.grid.is_none() && result.rows.columns.get(2).is_some_and(|c|c=="ttl") {
+                                                result.rows.columns[2]=t(cx,"redis.note.ttl_snapshot").to_string();
+                                                for row in &mut result.rows.values {if let Some(v)=row.get_mut(2) && let Some(ttl)=v.as_ref().and_then(|s|s.parse::<i64>().ok()) {*v=Some(match ttl{-1=>t(cx,"redis.note.persistent").to_string(),-2=>t(cx,"redis.note.missing").to_string(),-3=>t(cx,"redis.note.ttl_unknown").to_string(),_=>crate::duration::redis_duration(ttl,cx).to_string()});}}
+                                            }
+
                                             this.query.complete(token, Ok(()));
                                             this.last_revision = revision;
                                             this.last_offset = result.offset;
                                             this.more = result.more;
+                                            if saved.profile.kind==DatabaseKind::Redis && result.more && result.grid.is_none()
+                                                && let Some((plan,_))=&execution
+                                                && let Ok(mut args)=turbodbn_services::database::redis_value::read_command(&plan.sql)
+                                                && args[0].ends_with("SCAN")
+                                                && let Some(cursor)=result.rows.values.first().and_then(|r|r.first()).and_then(Clone::clone) {
+                                                if this.redis_pages.len()<256 {
+                                                    args[2]=cursor;
+                                                    let sql=args.iter().map(|a|serde_json::to_string(a).unwrap_or_default()).collect::<Vec<_>>().join(" ");
+                                                    this.redis_pages.insert(result.offset+result.rows.values.len().max(1),sql);
+                                                } else {this.more=false;}
+                                            }
+
                                             this.elapsed = result.elapsed_ms;
                                             this.operation = None;
                                             let rows = result.rows.values.len() as u64;
@@ -2007,7 +2036,7 @@ impl CellView {
                                                     grid.refresh(cx);
                                                 });
                                             }
-                                            this.notice = if read_only {
+                                            this.notice = if saved.profile.kind==DatabaseKind::Redis && execution.as_ref().is_some_and(|(p,_)|turbodbn_services::database::redis_value::read_command(&p.sql).is_ok_and(|a|a[0]=="MGET")) {t(cx,"redis.note.multi_readonly").to_string()}else if read_only {
                                                 crate::locale::tr(
                                                     cx,
                                                     "notes.query_rows",
@@ -2066,6 +2095,17 @@ impl CellView {
         cx.notify();
     }
     fn failed(&mut self, token: turbodbn_core::QueryToken, error: String, cx: &mut Context<Self>) {
+        if error.starts_with("redis.") {
+            feedback::redis_failure(
+                &error,
+                Some(token.request_id),
+                self.operation
+                    .as_ref()
+                    .map(|(_, t)| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0),
+                cx,
+            );
+        }
         self.policy_help = false;
         let error = crate::locale::message(cx, &error).to_string();
         let error = crate::locale::tr(
@@ -2329,6 +2369,156 @@ impl CellView {
         }
         self.execution_summary = summary;
     }
+    fn redis_generate(&self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.working(cx) || key.len() > 4096 || key.chars().any(char::is_control) {
+            return;
+        }
+        let (saved, database) = match self.binding(cx) {
+            Ok(v) => v,
+            Err(e) => {
+                feedback::error(e, cx);
+                return;
+            }
+        };
+        if let Some(advice) = crate::note_permissions::Advice::for_command(
+            self.access_mode,
+            &saved.profile,
+            "select",
+            cx,
+        ) {
+            cx.emit(CellEvent::PermissionBlocked(advice));
+            return;
+        }
+        let task = Uuid::new_v4();
+        let started = std::time::Instant::now();
+        self.log(task, crate::operation_log::Phase::Started, 0, 0, None, cx);
+        let quoted = serde_json::to_string(&key).unwrap_or_default();
+        let revision = self.revision;
+        let snapshot = saved.clone();
+        let endpoint = cx
+            .background_executor()
+            .spawn(async move { saved.endpoint(database.clone()).map(|e| (e, database)) });
+        cx.spawn_in(window, async move |owner, cx| {
+            let result: Result<String, String> = async {
+                let (endpoint, database) = endpoint.await?;
+                let (session, events) = Session::start(endpoint.profile, endpoint.password, false);
+                loop {
+                    match events
+                        .recv()
+                        .await
+                        .map_err(|_| "redis.note.failed".to_string())?
+                    {
+                        Event::Connected(_) => session
+                            .request(Operation {
+                                id: 1,
+                                kind: OperationKind::Workbench(Box::new(Request {
+                                    database: database.clone(),
+                                    action: Action::NoteExecute {
+                                        plan: Plan {
+                                            sql: format!("TYPE {quoted}"),
+                                            read_only: true,
+                                            confirm: false,
+                                            guards: vec![],
+                                        },
+                                        confirmed: false,
+                                        offset: 0,
+                                        page_size: 1,
+                                    },
+                                })),
+                            })
+                            .map_err(|_| "redis.note.failed".to_string())?,
+                        Event::Operation { result, .. } => {
+                            let OperationResult::Workbench(reply) = result? else {
+                                return Err("redis.note.failed".into());
+                            };
+                            let Reply::NoteResult(page) = *reply else {
+                                return Err("redis.note.failed".into());
+                            };
+                            let kind = page
+                                .rows
+                                .values
+                                .first()
+                                .and_then(|r| r.first())
+                                .and_then(Option::as_deref)
+                                .unwrap_or("none");
+                            return Ok(match kind {
+                                "hash" => format!("HSCAN {quoted} 0"),
+                                "set" => format!("SSCAN {quoted} 0"),
+                                "zset" => format!("ZSCAN {quoted} 0"),
+                                "list" => format!("LRANGE {quoted} 0 199"),
+                                _ => format!("GET {quoted}"),
+                            });
+                        }
+                        Event::Failed(_) | Event::Disconnected => {
+                            return Err("redis.note.failed".into());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .await;
+            let _ = owner.update_in(cx, |this, window, cx| {
+                this.log(
+                    task,
+                    if result.is_ok() {
+                        crate::operation_log::Phase::Succeeded
+                    } else {
+                        crate::operation_log::Phase::Failed
+                    },
+                    started.elapsed().as_millis() as u64,
+                    0,
+                    result.as_ref().err().map(String::as_str),
+                    cx,
+                );
+                if this.revision != revision
+                    || !this
+                        .connections
+                        .read(cx)
+                        .connection_snapshot_current(&snapshot)
+                {
+                    return;
+                }
+                match result {
+                    Ok(command) => this
+                        .editor
+                        .update(cx, |input, cx| input.set_value(command, window, cx)),
+                    Err(error) => feedback::error(crate::locale::message(cx, &error), cx),
+                }
+            });
+        })
+        .detach();
+    }
+    fn redis_query_key(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = cx.new(|cx| InputState::new(window, cx));
+        let owner = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let key = key.clone();
+            let input = key.clone();
+            let owner = owner.clone();
+            dialog
+                .title(t(cx, "redis.note.query_key"))
+                .child(Input::new(&key).cleanable(true))
+                .child(
+                    crate::feedback::actions()
+                        .child(crate::feedback::close_button(cx))
+                        .child(
+                            Button::new("generate-redis-read")
+                                .primary()
+                                .label(t(cx, "redis.note.generate"))
+                                .on_click(move |_, window, cx| {
+                                    let key = input.read(cx).value().to_string();
+                                    if key.is_empty() {
+                                        return;
+                                    }
+                                    window.close_dialog(cx);
+                                    let _ = owner.update(cx, |this, cx| {
+                                        this.redis_generate(key.clone(), window, cx)
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
     fn copy(&self, cx: &mut Context<Self>) {
         if let Some(value) = self.grid.read(cx).delegate().selected_value() {
             cx.write_to_clipboard(ClipboardItem::new_string(value));
@@ -2418,7 +2608,11 @@ impl CellView {
                     .text_color(crate::assets::note_color(0, cx)),
             )
             .tooltip(t(cx, "notes.explain"))
-            .disabled(locked || !self.assist_execution_supported(cx))
+            .disabled(
+                locked
+                    || !self.assist_execution_supported(cx)
+                    || self.assist_context(cx).0 == Some(DatabaseKind::Redis),
+            )
             .on_click(cx.listener(|this, _, window, cx| this.explain(window, cx)))
     }
     fn scope_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -3256,7 +3450,15 @@ impl Render for CellView {
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(t(cx, "sql_assist.edit_only")),
+                        .child(t(cx, "redis.note.help"))
+                        .child(
+                            Button::new("redis-query-key")
+                                .small()
+                                .label(t(cx, "redis.note.query_key"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.redis_query_key(window, cx)
+                                })),
+                        ),
                 );
             }
         } else if !self.title.read(cx).value().is_empty() {
@@ -3820,8 +4022,40 @@ impl Render for CellView {
             }
             if self.execution_summary.is_none() {
                 let stale = self.last_revision != self.revision;
-                let previous = self.last_offset.saturating_sub(self.query.page_size);
-                let next = self.last_offset + self.query.page_size;
+                let redis_scan = self.assist_context(cx).0 == Some(DatabaseKind::Redis)
+                    && self.executed_sql.as_ref().is_some_and(|s| {
+                        turbodbn_services::database::redis_value::read_command(s)
+                            .is_ok_and(|a| a[0].ends_with("SCAN"))
+                    });
+                let previous = if redis_scan {
+                    self.redis_pages
+                        .range(..self.last_offset)
+                        .next_back()
+                        .map(|(n, _)| *n)
+                        .unwrap_or(0)
+                } else {
+                    self.last_offset.saturating_sub(self.query.page_size)
+                };
+                let next = if redis_scan {
+                    self.redis_pages
+                        .range((
+                            std::ops::Bound::Excluded(self.last_offset),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .next()
+                        .map(|(n, _)| *n)
+                        .unwrap_or(self.last_offset)
+                } else {
+                    self.last_offset + self.query.page_size
+                };
+                let page = if redis_scan {
+                    self.redis_pages
+                        .keys()
+                        .take_while(|n| **n <= self.last_offset)
+                        .count()
+                } else {
+                    self.last_offset / self.query.page_size + 1
+                };
                 body = body.child(
                     div()
                         .h_flex()
@@ -3846,7 +4080,7 @@ impl Render for CellView {
                                     this.run(previous, window, cx)
                                 })),
                         )
-                        .child((self.last_offset / self.query.page_size + 1).to_string())
+                        .child(page.to_string())
                         .child(
                             Button::new("note-next")
                                 .ghost()

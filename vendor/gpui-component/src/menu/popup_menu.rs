@@ -1080,10 +1080,15 @@ impl PopupMenu {
     }
 
     /// Calculate the anchor corner and left offset for child submenu
-    fn update_submenu_menu_anchor(&mut self, window: &Window) {
+    fn update_submenu_menu_anchor(&mut self, window: &Window, cx: &App) {
         let bounds = self.bounds;
-        let max_width = self.max_width();
-        let (anchor, left) = if max_width + bounds.origin.x > window.bounds().size.width {
+        let child_width = self
+            .active_submenu()
+            .map(|menu| menu.read(cx).max_width())
+            .unwrap_or_else(|| self.max_width());
+        let (anchor, left) = if bounds.origin.x + bounds.size.width + child_width - px(8.)
+            > window.viewport_size().width
+        {
             (Corner::TopRight, -px(16.))
         } else {
             (Corner::TopLeft, bounds.size.width - px(8.))
@@ -1117,6 +1122,13 @@ impl PopupMenu {
         const EDGE_PADDING: Pixels = px(4.);
         const INNER_PADDING: Pixels = px(8.);
 
+        // Items built through an erased App context still need a parent for focus and dismissal.
+        if let PopupMenuItem::Submenu { menu, .. } = item {
+            if menu.entity_id() != cx.entity().entity_id() && menu.read(cx).parent_menu.is_none() {
+                let parent = cx.entity().downgrade();
+                menu.update(cx, |menu, _| menu.parent_menu = Some(parent));
+            }
+        }
         let is_submenu = matches!(item, PopupMenuItem::Submenu { .. });
         let group_name = format!("popup-menu-item-{}", ix);
 
@@ -1316,7 +1328,7 @@ struct RenderOptions {
 
 impl Render for PopupMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.update_submenu_menu_anchor(window);
+        self.update_submenu_menu_anchor(window, cx);
 
         if let Some(search) = &mut self.search
             && !search.observed
@@ -1393,9 +1405,11 @@ impl Render for PopupMenu {
             }))
             .when_some(self.search.as_ref(), |this, search| {
                 this.child(
-                    div()
-                        .p_1()
-                        .child(crate::input::Input::new(&search.input).cleanable(true)),
+                    div().w(max_width).p_1().child(
+                        crate::input::Input::new(&search.input)
+                            .cleanable(true)
+                            .w_full(),
+                    ),
                 )
             })
             .popover_style(cx)

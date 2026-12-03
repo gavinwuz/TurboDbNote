@@ -66,7 +66,8 @@ struct DatabaseFilter {
 pub(super) struct Tree {
     database_filters: HashMap<Uuid, DatabaseFilter>,
     redis_stats: HashMap<Uuid, (u64, Vec<workbench::RedisDbStat>)>,
-    redis_stats_loading: HashSet<Uuid>,
+    redis_stats_loading: HashMap<Uuid, u64>,
+    redis_stats_next: u64,
     redis_show_empty: HashSet<Uuid>,
     redis_pages: HashMap<Scope, redis_tree::RedisPage>,
     redis_inputs: HashMap<Scope, Entity<InputState>>,

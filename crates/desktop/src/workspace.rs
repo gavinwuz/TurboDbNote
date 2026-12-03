@@ -582,7 +582,12 @@ impl Workspace {
                 } else {
                     &this.right_order
                 };
-                let names = crate::tabs::targets(order, &event.name, event.mode);
+                let visual_order = if this.center_order.contains(&event.name) {
+                    crate::tabs::presentation_order(order)
+                } else {
+                    order.clone()
+                };
+                let names = crate::tabs::targets(&visual_order, &event.name, event.mode);
                 if names.contains(&"settings".into()) {
                     if this.ai.read(cx).settings_saving() {
                         return;

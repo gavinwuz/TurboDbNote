@@ -222,3 +222,9 @@ Windows in-app updates require explicit confirmation, retain the installation di
 MySQL driver details can manage external mysql/mysqldump directories independently from the query driver. Without an explicit export client, modern MySQL SQL-file exports use the internal ordinary-table/InnoDB snapshot path. Unsupported objects and engines require an external client; official-version downloads are manual links, not a verified managed installer.
 
 Modern MySQL without an external client now uses the internal protocol for connection transfers, new-database copies and SQL-file imports as well. Schema/data transfers offer create-missing, reviewed schema synchronization and explicitly confirmed rebuild policies. Source data is staged before target deletion; data writes use InnoDB transactions, while DDL is not globally rollback-safe. Error-detail copying includes the parent redacted message.
+
+Redis-bound Note cells support bounded read-only commands, typed Key query generation and cursor/range paging. Key expiry displays days and offers confirmed editing with duration units and common presets; script permissions are required, and Redis cluster scope remains the connected node.
+
+Crowded center panes automatically group tabs into Notes, Data/Redis Keys and Structure/ER/Indexes. Groups can collapse or close using existing draft guards; the current page remains separately accessible in the overflow menu, with category submenus for other opened pages.
+
+Redis Note results show type and TTL attributes, with per-Key TTL in MGET. Read/write mode enables confirmed value/member/expiry editing; Admin adds bounded snapshot-checked Key deletion. Typed commands remain read-only, and stale or uncertain writes require a fresh query.

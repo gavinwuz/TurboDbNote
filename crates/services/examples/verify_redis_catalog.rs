@@ -161,6 +161,7 @@ fn main() {
             expected: Some(original_value.into()),
             value: edited_value.into(),
             delete: false,
+            delete_fingerprint: None,
         };
         assert!(
             request(Action::RedisWrite(mutation.clone())).is_ok(),
@@ -182,7 +183,8 @@ fn main() {
                     } else {
                         "added".into()
                     },
-                    delete: false
+                    delete: false,
+                    delete_fingerprint: None,
                 }
             ))
             .is_ok()

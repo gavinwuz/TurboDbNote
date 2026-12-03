@@ -138,9 +138,60 @@ pub fn confirm_labels(
     cx: &mut App,
     action: impl Fn(&mut Window, &mut App) + 'static,
 ) {
+    confirm_labels_inner(
+        title,
+        body,
+        (cancel_label, accept_label),
+        false,
+        window,
+        cx,
+        action,
+    );
+}
+
+pub fn confirm_preview(
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+    action: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    confirm_labels_inner(
+        title,
+        body,
+        (
+            crate::locale::t(cx, "feedback.close"),
+            crate::locale::t(cx, "feedback.confirm"),
+        ),
+        true,
+        window,
+        cx,
+        action,
+    );
+}
+
+fn confirm_labels_inner(
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+    labels: (SharedString, SharedString),
+    preview: bool,
+    window: &mut Window,
+    cx: &mut App,
+    action: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let (cancel_label, accept_label) = labels;
     let title = title.into();
     let body = body.into();
     let action = std::rc::Rc::new(action);
+    let scroll = ScrollHandle::new();
+    let height = px(((body
+        .lines()
+        .map(|line| line.chars().count() / 42 + 1)
+        .sum::<usize>()
+        + 1)
+        * 20
+        + 32)
+        .clamp(96, 300) as f32);
     window.open_dialog(cx, move |dialog, _, _| {
         let action = action.clone();
         let keyboard_action = action.clone();
@@ -162,13 +213,25 @@ pub fn confirm_labels(
                     .items_start()
                     .gap_3()
                     .child(Icon::new(IconName::TriangleAlert))
-                    .child(
+                    .child(if preview {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(height)
+                            .child(crate::content_scroll::view(
+                                "write-confirmation-preview",
+                                &scroll,
+                                div().whitespace_normal().child(body.clone()),
+                            ))
+                            .into_any_element()
+                    } else {
                         div()
                             .flex_1()
                             .min_w_0()
                             .whitespace_normal()
-                            .child(body.clone()),
-                    ),
+                            .child(body.clone())
+                            .into_any_element()
+                    }),
             )
             .footer(move |_, _, _, cx| {
                 let action = action.clone();
@@ -510,4 +573,42 @@ pub fn ddl_context(event: DdlContext, cx: &mut App) {
         }
         hub.update(cx, |_, cx| cx.emit(event));
     });
+}
+
+/// Redis adapters return semantic codes only; never copy raw server replies or key contents.
+pub fn redis_failure(code: &str, task: Option<uuid::Uuid>, elapsed_ms: u64, cx: &mut App) {
+    let message = crate::locale::message(cx, code).to_string();
+    let code = if code.starts_with("redis.")
+        && code.len() < 80
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+    {
+        code
+    } else {
+        "redis.note.failed"
+    };
+    let text = format!(
+        "Message: {message}\nTask: {}\nApp: {}\nAdapter: TurboDBNote native Redis\nExecution path: built-in Redis session\nStage: redis-operation\nElapsed ms: {elapsed_ms}\nDiagnostic: {code}",
+        task.map(|id| id.to_string())
+            .unwrap_or_else(|| "unavailable".into()),
+        env!("CARGO_PKG_VERSION")
+    );
+    action_error(
+        message.into(),
+        crate::locale::t(cx, "export.error.details"),
+        move |_, cx| {
+            details(
+                DetailRequest {
+                    inspector: false,
+                    refresh: false,
+                    title: crate::locale::t(cx, "export.error.details").to_string(),
+                    entries: vec![],
+                    text: text.clone(),
+                },
+                cx,
+            );
+        },
+        cx,
+    );
 }

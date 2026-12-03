@@ -9,7 +9,7 @@ use gpui::{
 use rust_i18n::t;
 
 use crate::{
-    ActiveTheme, AxisExt, IconName, Placement, Selectable, Sizable,
+    ActiveTheme, AxisExt, IconName, Placement, Selectable, Sizable, StyledExt,
     button::{Button, ButtonVariants as _},
     dock::PanelInfo,
     h_flex,
@@ -80,6 +80,7 @@ pub struct TabPanel {
     tab_bar_scroll_handle: ScrollHandle,
     tab_reveal_state: Option<(Vec<gpui::EntityId>, Option<gpui::EntityId>, u32)>,
     compact_tabs: bool,
+    collapsed_categories: std::collections::BTreeSet<SharedString>,
     tab_bar_width: f32,
     zoomed: bool,
     collapsed: bool,
@@ -162,6 +163,8 @@ impl Panel for TabPanel {
 }
 
 impl TabPanel {
+    pub const AUTO_GROUP_THRESHOLD: usize = 8;
+
     pub fn new(
         stack_panel: Option<WeakEntity<StackPanel>>,
         dock_area: WeakEntity<DockArea>,
@@ -177,6 +180,7 @@ impl TabPanel {
             tab_bar_scroll_handle: ScrollHandle::new(),
             tab_reveal_state: None,
             compact_tabs: false,
+            collapsed_categories: Default::default(),
             tab_bar_width: 880.,
             will_split_placement: None,
             zoomed: false,
@@ -672,17 +676,96 @@ impl TabPanel {
         let is_bottom_dock = bottom_dock_button.is_some();
 
         let panel_style = dock_area.read(cx).panel_style;
-        // Reveal only on selection/layout changes. Wheel scrolling must not pull back.
-        let visible_ids = self.visible_panels(cx).map(|p| p.view().entity_id()).collect::<Vec<_>>();
+        let grouped =
+            self.compact_tabs && self.visible_panels(cx).count() >= Self::AUTO_GROUP_THRESHOLD;
+        let mut categories: Vec<(SharedString, usize, Arc<dyn PanelView>)> = vec![];
+        for panel in self.visible_panels(cx) {
+            if let Some(label) = panel.tab_category(cx) {
+                if let Some((_, count, _)) = categories.iter_mut().find(|(key, _, _)| *key == label)
+                {
+                    *count += 1;
+                } else {
+                    categories.push((label, 1, panel));
+                }
+            }
+        }
+        let mut displayed = self
+            .panels
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.visible(cx))
+            .map(|(i, p)| (i, p.clone()))
+            .collect::<Vec<_>>();
+        if grouped {
+            displayed.sort_by_key(|(_, p)| {
+                p.tab_category(cx)
+                    .and_then(|key| categories.iter().position(|(k, _, _)| *k == key))
+                    .map(|i| i + 1)
+                    .unwrap_or(0)
+            });
+            displayed.retain(|(_, p)| {
+                state.active_panel.as_ref() == Some(p)
+                    || p.tab_category(cx)
+                        .is_none_or(|key| !self.collapsed_categories.contains(&key))
+            });
+        }
+        let visible_ids = displayed
+            .iter()
+            .map(|(_, p)| p.view().entity_id())
+            .collect::<Vec<_>>();
         let active_id = state.active_panel.as_ref().map(|p| p.view().entity_id());
         let reveal_state = (visible_ids, active_id, self.tab_bar_width.to_bits());
         if self.tab_reveal_state.as_ref() != Some(&reveal_state) {
-            if let Some(index) = reveal_state.1.and_then(|id| reveal_state.0.iter().position(|visible| *visible == id)) {
+            if let Some(index) = reveal_state
+                .1
+                .and_then(|id| reveal_state.0.iter().position(|p| *p == id))
+            {
                 self.tab_bar_scroll_handle.scroll_to_item(index);
             }
             self.tab_reveal_state = Some(reveal_state);
         }
-        let visible_panels = self.visible_panels(cx).collect::<Vec<_>>();
+        let visible_panels = displayed.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>();
+        let mut category_bar = h_flex().gap_1().px_1().flex_wrap();
+        if grouped {
+            for (label, count, panel) in categories {
+                let collapsed = self.collapsed_categories.contains(&label);
+                let selected = state
+                    .active_panel
+                    .as_ref()
+                    .is_some_and(|p| p.tab_category(cx).as_ref() == Some(&label));
+                let toggle = label.clone();
+                category_bar = category_bar.child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new(SharedString::from(format!("category-{label}")))
+                                .small()
+                                .ghost()
+                                .label(format!(
+                                    "{} {label} ({count})",
+                                    if collapsed { "▸" } else { "▾" }
+                                ))
+                                .when(selected, |b| b.bg(cx.theme().tab_active))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.collapsed_categories.remove(&toggle) {
+                                        this.collapsed_categories.insert(toggle.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("close-category-{label}")))
+                                .small()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip(format!("{}: {label}", t!("Dock.Close")))
+                                .on_click(move |_, window, cx| {
+                                    panel.close_tab_category(window, cx)
+                                }),
+                        ),
+                );
+            }
+        }
 
         if !self.compact_tabs && visible_panels.len() == 1 && panel_style == PanelStyle::default() {
             let panel = visible_panels.get(0).unwrap();
@@ -774,7 +857,8 @@ impl TabPanel {
                         .children(bottom_dock_button),
                 )
             })
-            .children(self.panels.iter().enumerate().filter_map(|(ix, panel)| {
+            .children(displayed.iter().filter_map(|(ix, panel)| {
+                let ix = *ix;
                 let mut active = state.active_panel.as_ref() == Some(panel);
                 let droppable = self.collapsed;
 
@@ -899,8 +983,10 @@ impl TabPanel {
             .into_any_element();
         let owner = cx.entity().downgrade();
         div()
+            .v_flex()
             .relative()
             .w_full()
+            .when(grouped, |row| row.child(category_bar))
             .child(bar)
             .when(self.compact_tabs, |row| {
                 row.child(
@@ -947,10 +1033,17 @@ impl TabPanel {
 
         v_flex()
             .id("active-panel")
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| { this.tab_reveal_state = None; cx.notify(); }))
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.tab_reveal_state = None;
+                cx.notify();
+            }))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "f2" | "f5") || event.keystroke.key == "enter" && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform) {
-                    this.tab_reveal_state = None; cx.notify();
+                if matches!(event.keystroke.key.as_str(), "f2" | "f5")
+                    || event.keystroke.key == "enter"
+                        && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                {
+                    this.tab_reveal_state = None;
+                    cx.notify();
                 }
             }))
             .group("")

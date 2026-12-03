@@ -18,6 +18,25 @@ pub fn elapsed(ms: u64) -> String {
         )
     }
 }
+pub fn redis_duration(seconds: i64, cx: &gpui::App) -> gpui::SharedString {
+    let seconds = seconds.max(0);
+    let clock = format!(
+        "{:02}:{:02}:{:02}",
+        seconds % 86400 / 3600,
+        seconds % 3600 / 60,
+        seconds % 60
+    );
+    if seconds >= 86400 {
+        crate::locale::tr(
+            cx,
+            "redis.ttl_days",
+            &[("days", &(seconds / 86400).to_string()), ("time", &clock)],
+        )
+    } else {
+        clock.into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

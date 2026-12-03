@@ -3,6 +3,8 @@ use workbench::{Change, Column, FilterSet, PageOptions, Reply, Schema};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GridSource {
+    #[serde(default)]
+    pub redis: Option<Box<super::super::redis_value::NoteMeta>>,
     pub object: Option<Object>,
     pub schema: Schema,
     pub editable: bool,
@@ -26,6 +28,7 @@ pub enum GridAction {
 }
 pub(super) fn readonly(columns: &[String]) -> GridSource {
     GridSource {
+        redis: None,
         object: None,
         schema: Schema {
             columns: columns
@@ -224,6 +227,7 @@ pub(super) async fn source_info(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(GridSource {
+        redis: None,
         object: Some(object),
         schema,
         editable,

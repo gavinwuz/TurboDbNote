@@ -65,6 +65,12 @@ pub trait Panel: EventEmitter<PanelEvent> + Render + Focusable {
         None
     }
 
+    /// Optional presentation-only tab category. Collapsing never removes a panel.
+    fn tab_category(&self, _cx: &App) -> Option<SharedString> {
+        None
+    }
+    fn close_tab_category(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
     /// The title of the panel
     fn title(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         SharedString::from(t!("Dock.Unnamed"))
@@ -169,6 +175,10 @@ pub trait PanelView: 'static + Send + Sync {
     fn panel_name(&self, cx: &App) -> &'static str;
     fn panel_id(&self, cx: &App) -> EntityId;
     fn tab_name(&self, cx: &App) -> Option<SharedString>;
+    fn tab_category(&self, _cx: &App) -> Option<SharedString> {
+        None
+    }
+    fn close_tab_category(&self, _window: &mut Window, _cx: &mut App) {}
     fn title(&self, window: &mut Window, cx: &mut App) -> AnyElement;
     fn title_suffix(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement>;
     fn title_style(&self, cx: &App) -> Option<TitleStyle>;
@@ -200,6 +210,12 @@ impl<T: Panel> PanelView for Entity<T> {
         self.read(cx).tab_name(cx)
     }
 
+    fn tab_category(&self, cx: &App) -> Option<SharedString> {
+        self.read(cx).tab_category(cx)
+    }
+    fn close_tab_category(&self, window: &mut Window, cx: &mut App) {
+        self.update(cx, |p, cx| p.close_tab_category(window, cx));
+    }
     fn title(&self, window: &mut Window, cx: &mut App) -> AnyElement {
         self.update(cx, |this, cx| this.title(window, cx).into_any_element())
     }

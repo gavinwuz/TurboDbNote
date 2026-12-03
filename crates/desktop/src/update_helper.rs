@@ -220,6 +220,11 @@ fn work(
     let status = Command::new(&path)
         .arg("/SP-")
         .arg("/SILENT")
+        .arg(if request.language == "zh-CN" {
+            "/LANG=chinesesimp"
+        } else {
+            "/LANG=english"
+        })
         .arg("/SUPPRESSMSGBOXES")
         .arg("/NORESTART")
         .arg("/TURBODBNUPDATE=1")

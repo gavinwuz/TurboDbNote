@@ -1185,6 +1185,14 @@ impl NoteView {
     }
 }
 impl Panel for NoteView {
+    fn tab_category(&self, cx: &App) -> Option<SharedString> {
+        (self.key != "notebook").then(|| t(cx, "tabs.type.notes"))
+    }
+    fn close_tab_category(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let key = self.key.clone();
+        cx.defer(move |cx| crate::tabs::send(key, crate::tabs::CloseMode::Notes, cx));
+    }
+
     fn zoomable(&self, _: &App) -> Option<gpui_component::dock::PanelControl> {
         None
     }
@@ -1621,6 +1629,14 @@ impl Focusable for NotePane {
     }
 }
 impl Panel for NotePane {
+    fn tab_category(&self, cx: &App) -> Option<SharedString> {
+        (self.key != "notebook").then(|| t(cx, "tabs.type.notes"))
+    }
+    fn close_tab_category(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let key = self.key.clone();
+        cx.defer(move |cx| crate::tabs::send(key, crate::tabs::CloseMode::Notes, cx));
+    }
+
     fn zoomable(&self, _: &App) -> Option<gpui_component::dock::PanelControl> {
         None
     }

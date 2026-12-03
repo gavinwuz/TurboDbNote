@@ -148,6 +148,15 @@ pub enum Action {
     },
     MongoWrite(turbodbn_core::mongo::Mutation),
     RedisWrite(super::redis_value::Mutation),
+    RedisExpiry {
+        key: Vec<u8>,
+        seconds: Option<u64>,
+        confirmed: bool,
+        #[serde(default)]
+        expected_deadline: Option<i64>,
+        #[serde(default)]
+        expected_kind: Option<String>,
+    },
     RedisDatabaseStats,
     RedisPrefixPrepare {
         prefix: Vec<u8>,
@@ -781,6 +790,7 @@ pub async fn run(
         | Action::RedisDatabaseStats
         | Action::RedisScan { .. }
         | Action::RedisValue { .. }
+        | Action::RedisExpiry { .. }
         | Action::RedisWrite(_) => Err("此操作仅适用于 Redis".into()),
         Action::NoteGrid {
             plan,

@@ -474,97 +474,193 @@ impl Render for EmptyPane {
     }
 }
 
+pub(crate) fn type_key(name: &str) -> &'static str {
+    if name == "notebook" {
+        return "tabs.type.other";
+    }
+    match category(name) {
+        CloseMode::Notes => "tabs.type.notes",
+        CloseMode::Data => "tabs.type.data",
+        CloseMode::Structure => "tabs.type.structure",
+        _ => "tabs.type.other",
+    }
+}
+pub(crate) fn presentation_order(names: &[String]) -> Vec<String> {
+    if names.len() < gpui_component::dock::TabPanel::AUTO_GROUP_THRESHOLD {
+        return names.to_vec();
+    }
+    let mut groups = Vec::new();
+    for n in names {
+        let key = type_key(n);
+        if key != "tabs.type.other" && !groups.contains(&key) {
+            groups.push(key);
+        }
+    }
+    let mut result = names.to_vec();
+    result.sort_by_key(|n| {
+        groups
+            .iter()
+            .position(|k| *k == type_key(n))
+            .map(|i| i + 1)
+            .unwrap_or(0)
+    });
+    result
+}
 pub(crate) fn opened_notes(
     mut menu: PopupMenu,
     origin: &str,
     window: &mut Window,
     cx: &mut App,
 ) -> PopupMenu {
-    let mut notes = cx.global::<TabRouter>().2.clone();
-    notes.sort_by_key(|note| note.key != origin);
-    let mut terms = Vec::new();
-    let mut last_group = None;
-    for note in notes.iter().cloned() {
-        let current = note.key == origin;
-        if last_group != Some(current) {
-            menu = menu.label(t(
-                cx,
-                if current {
-                    "tabs.group.current"
-                } else {
-                    "tabs.group.opened"
-                },
-            ));
-            terms.push(
-                notes
-                    .iter()
-                    .filter(|n| (n.key == origin) == current)
-                    .map(|n| format!("{} {} {}", n.title, n.project, n.connection))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            );
-            last_group = Some(current);
-        }
-        let key = note.key.clone();
-        let project = if note.project.is_empty() {
-            t(cx, "dbwork.ungrouped").to_string()
-        } else {
-            note.project
-        };
-        terms.push(format!("{} {} {}", note.title, project, note.connection));
-        let info = format!("{} · {} · {}", note.title, project, note.connection);
-        let row_id = key.clone();
-        menu = menu.item(
-            PopupMenuItem::element(move |_, cx| {
-                let info = info.clone();
-                div()
-                    .id(SharedString::from(format!("opened-note-{row_id}")))
-                    .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(info.clone()).build(window, cx)
-                    })
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .w(px(520.))
-                    .min_w_0()
-                    .text_sm()
-                    .child(Icon::new(note.icon.clone()))
-                    .child(div().flex_1().min_w_0().truncate().child(format!(
-                        "{}{}",
-                        if note.dirty { "● " } else { "" },
-                        note.title
-                    )))
-                    .child(
-                        div()
-                            .w(px(110.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(project.clone()),
-                    )
-                    .child(
-                        div()
-                            .w(px(38.))
-                            .flex_shrink_0()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(note.position.clone()),
-                    )
-            })
-            .checked(note.key == origin)
-            .on_click(move |_, window, cx| {
-                let key = key.clone();
-                window.defer(cx, move |_, cx| layout(LayoutAction::Select(key), cx));
-            }),
-        );
+    let notes = cx.global::<TabRouter>().2.clone();
+    if let Some(current) = notes.iter().find(|n| n.key == origin) {
+        menu = menu.label(t(cx, "tabs.group.current"));
+        menu = opened_row(menu, current.clone(), origin, cx);
     }
-    menu.min_w(px(360.))
-        .max_w(px(640.))
-        .max_h(px(420.))
-        .searchable(t(cx, "tabs.opened.search"), terms, window, cx)
+    menu = menu.label(t(cx, "tabs.group.opened"));
+    menu = page_submenu(
+        menu,
+        format!("{} ({})", t(cx, "tabs.type.all"), notes.len()),
+        notes.clone(),
+        origin.to_owned(),
+        window,
+        cx,
+    );
+    for key in [
+        "tabs.type.notes",
+        "tabs.type.data",
+        "tabs.type.structure",
+        "tabs.type.other",
+    ] {
+        let members = notes
+            .iter()
+            .filter(|n| n.key != origin && type_key(&n.key) == key)
+            .cloned()
+            .collect::<Vec<_>>();
+        if members.is_empty() {
+            continue;
+        }
+        let label = format!("{} ({})", t(cx, key), members.len());
+        menu = page_submenu(menu, label, members, origin.to_owned(), window, cx);
+    }
+    menu.min_w(px(300.)).max_h(px(420.))
+}
+fn page_submenu(
+    menu: PopupMenu,
+    label: String,
+    members: Vec<OpenNote>,
+    origin: String,
+    window: &mut Window,
+    cx: &mut App,
+) -> PopupMenu {
+    let submenu = PopupMenu::build(window, cx, move |mut menu, window, cx| {
+        let terms = members
+            .iter()
+            .map(|n| format!("{} {} {}", n.title, n.project, n.connection))
+            .collect();
+        for note in members.iter().cloned() {
+            menu = opened_row(menu, note, &origin, cx);
+        }
+        menu.min_w(px(360.))
+            .max_w(px(640.))
+            .max_h(px(420.))
+            .searchable(t(cx, "tabs.opened.search"), terms, window, cx)
+    });
+    menu.item(PopupMenuItem::submenu(label, submenu))
+}
+fn opened_row(mut menu: PopupMenu, note: OpenNote, origin: &str, cx: &App) -> PopupMenu {
+    let current = note.key == origin;
+    let key = note.key.clone();
+    let project = if note.project.is_empty() {
+        t(cx, "dbwork.ungrouped").to_string()
+    } else {
+        note.project
+    };
+    let info = format!("{} · {} · {}", note.title, project, note.connection);
+    let row_id = key.clone();
+    menu = menu.item(
+        PopupMenuItem::element(move |_, cx| {
+            let info = info.clone();
+            div()
+                .id(SharedString::from(format!("opened-note-{row_id}")))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(info.clone()).build(window, cx)
+                })
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .w(px(520.))
+                .min_w_0()
+                .text_sm()
+                .child(Icon::new(note.icon.clone()))
+                .child(div().flex_1().min_w_0().truncate().child(format!(
+                    "{}{}",
+                    if note.dirty { "● " } else { "" },
+                    note.title
+                )))
+                .child(
+                    div()
+                        .w(px(110.))
+                        .flex_shrink_0()
+                        .truncate()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(project.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(38.))
+                        .flex_shrink_0()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(note.position.clone()),
+                )
+        })
+        .checked(current)
+        .on_click(move |_, window, cx| {
+            let key = key.clone();
+            window.defer(cx, move |_, cx| layout(LayoutAction::Select(key), cx));
+        }),
+    );
+
+    menu
 }
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn grouped_order_preserves_members_and_close_direction() {
+        let data_a = r#"["data","id","db","","a","Grid",1]"#.to_string();
+        let data_b = r#"["data","id","db","","b","Grid",1]"#.to_string();
+        let er = r#"["data","id","db","","a","Er",1]"#.to_string();
+        let names = vec![
+            "notebook".into(),
+            data_a.clone(),
+            "note-a".into(),
+            er.clone(),
+            data_b.clone(),
+            "note-b".into(),
+            "settings".into(),
+            "note-c".into(),
+        ];
+        let ordered = super::presentation_order(&names);
+        assert_eq!(
+            ordered,
+            vec![
+                "notebook".to_string(),
+                "settings".to_string(),
+                data_a.clone(),
+                data_b.clone(),
+                "note-a".into(),
+                "note-b".into(),
+                "note-c".into(),
+                er.clone()
+            ]
+        );
+        assert_eq!(
+            super::targets(&ordered, &data_b, super::CloseMode::Left),
+            vec!["notebook".to_string(), "settings".to_string(), data_a]
+        );
+        assert_eq!(super::presentation_order(&names[..3]), names[..3]);
+    }
     #[::core::prelude::v1::test]
     fn category_close_preserves_fixed_and_unrelated_tabs() {
         use super::*;

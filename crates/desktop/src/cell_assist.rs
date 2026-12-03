@@ -1828,6 +1828,7 @@ impl CellView {
                     | DatabaseKind::Sqlite
                     | DatabaseKind::PostgreSql
                     | DatabaseKind::ClickHouse
+                    | DatabaseKind::Redis
             )
         )
     }
