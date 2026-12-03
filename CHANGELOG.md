@@ -4,6 +4,8 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-03
+
 - Verified with 513 passing workspace tests (one ignored), Clippy, isolated Redis 5.0 protocol checks and Windows native-window value/TTL edits, guarded deletion and conflict details. Real Redis clusters, business servers and end-to-end upgrade installation remain unverified.
 
 - Show Redis type/TTL attributes in Note results and per-Key TTL for MGET. Gate confirmed value/member/expiry edits by Note mode and whole-Key deletion by Admin; use original-value, expiry-deadline and bounded content snapshots, reject stale writes, and keep the result toolbar scrollable in narrow panes.
