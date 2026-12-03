@@ -1695,10 +1695,21 @@ async fn execute_inner(
     }
     let more = plan.read_only && rows.values.len() > size;
     rows.values.truncate(size);
-    let grid = if plan.read_only && !script {
-        let info = result_grid::source_info(c, kind, database, &plan.sql, &rows.columns)
+    let grid = if plan.read_only {
+        let mut info = result_grid::source_info(c, kind, database, &plan.sql, &rows.columns)
             .await
             .unwrap_or_else(|_| result_grid::readonly(&rows.columns));
+        if info.object.is_none()
+            && let Ok(display) =
+                result_grid::display_info(c, kind, database, &plan.sql, &rows.columns).await
+        {
+            info = display;
+        }
+        // Script rowsets may display ownership metadata, but never gain row editing.
+        if script {
+            info.editable = false;
+            info.complete_row = false;
+        }
         if rows.columns.is_empty() {
             rows.columns = info.schema.columns.iter().map(|c| c.name.clone()).collect();
         }
@@ -3100,7 +3111,9 @@ mod command_policy_tests {
                         .await
                         .unwrap();
                 assert_eq!(result.rows.values, vec![vec![Some("2".into())]]);
-                assert!(result.grid.is_none());
+                let grid = result.grid.unwrap();
+                assert!(!grid.editable);
+                assert_ne!(grid.schema.columns[0].data_type, "unknown");
                 let plan = prepare(
                     &mut db,
                     DatabaseKind::Sqlite,

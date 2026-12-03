@@ -4,6 +4,14 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+- Verified with 515 passing workspace tests (one ignored), Clippy and isolated Windows UI checks. Stabilize the localhost ClickHouse HTTP fixture by explicitly using blocking accepted sockets on Windows; no production transport retry behavior changes.
+
+- Preserve column types/comments for mapped JOIN and aliased query columns and each script rowset without enabling unsafe editing. Clear obsolete single-query errors when running a batch; retain semicolon-aware multi-line parsing. Show full cell content in an adjustable right pane while keeping the result table visible.
+
+- Keep the active page visible beside a collapsed group, show icon/title member lists on hover or right-click, and use contrast-safe group labels with a compact color palette. Restored object tabs load once when activated; Note SQL is not automatically executed.
+
+- Replace automatic tab categories with explicitly created inline tab groups: create/join or group the current pane by type, customize names/colors, collapse without closing pages, and ungroup while restoring original order. Persist groups with the workspace layout.
+
 ## [0.1.16] - 2026-12-03
 
 - Verified with 513 passing workspace tests (one ignored), Clippy, isolated Redis 5.0 protocol checks and Windows native-window value/TTL edits, guarded deletion and conflict details. Real Redis clusters, business servers and end-to-end upgrade installation remain unverified.

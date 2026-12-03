@@ -557,6 +557,11 @@ impl Workspace {
                 cx.notify();
             },
         );
+        cx.observe_global::<gpui_component::dock::TabGroups>(|this, cx| {
+            this.save_center_layout(cx);
+            cx.notify();
+        })
+        .detach();
         let router = cx.global::<TabRouter>().0.clone();
         let tab_subscription =
             cx.subscribe_in(&router, window, |this, _, event: &CloseTabs, window, cx| {
@@ -587,7 +592,22 @@ impl Workspace {
                 } else {
                     order.clone()
                 };
-                let names = crate::tabs::targets(&visual_order, &event.name, event.mode);
+                let names = if let CloseMode::Group(id) = event.mode {
+                    gpui_component::dock::tab_groups(cx)
+                        .groups
+                        .iter()
+                        .find(|g| g.id == id)
+                        .map(|g| {
+                            this.center_order
+                                .iter()
+                                .filter(|k| g.members.contains(k) && !crate::tabs::is_fixed(k))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    crate::tabs::targets(&visual_order, &event.name, event.mode)
+                };
                 if names.contains(&"settings".into()) {
                     if this.ai.read(cx).settings_saving() {
                         return;

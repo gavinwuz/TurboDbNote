@@ -60,6 +60,9 @@ impl Fixture {
                         continue;
                     }
                 };
+                // Windows accepted sockets can inherit the listener's nonblocking mode.
+                // read_exact/write_all below require blocking I/O across partial packets.
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();

@@ -1185,6 +1185,9 @@ impl NoteView {
     }
 }
 impl Panel for NoteView {
+    fn tab_key(&self, _: &App) -> Option<SharedString> {
+        Some(self.key.clone().into())
+    }
     fn tab_category(&self, cx: &App) -> Option<SharedString> {
         (self.key != "notebook").then(|| t(cx, "tabs.type.notes"))
     }
@@ -1629,6 +1632,9 @@ impl Focusable for NotePane {
     }
 }
 impl Panel for NotePane {
+    fn tab_key(&self, _: &App) -> Option<SharedString> {
+        Some(self.key.clone().into())
+    }
     fn tab_category(&self, cx: &App) -> Option<SharedString> {
         (self.key != "notebook").then(|| t(cx, "tabs.type.notes"))
     }

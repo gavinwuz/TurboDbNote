@@ -1278,6 +1278,17 @@ pub fn viewport(
 mod tests {
     use super::*;
     #[test]
+    fn query_cells_keep_blank_lines_and_split_only_sql_delimiters() {
+        let sql =
+            "SELECT\n  'a;b' AS value\n\nFROM example\nWHERE id = 1;\n\n-- comment ;\nSELECT 2;";
+        let ranges = editor_query_target(sql, SqlDialect::MySql, 0..0, 0, false).unwrap();
+        assert_eq!(ranges.len(), 2);
+        assert!(sql[ranges[0].clone()].contains("\n\nFROM example"));
+        assert!(sql[ranges[0].clone()].contains("'a;b'"));
+        assert!(sql[ranges[1].clone()].contains("SELECT 2"));
+    }
+
+    #[test]
     fn only_read_only_batches_bypass_authorization() {
         for dialect in [
             SqlDialect::MySql,

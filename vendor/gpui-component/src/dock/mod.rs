@@ -1,4 +1,6 @@
 mod dock;
+mod tab_groups;
+pub use tab_groups::*;
 mod invalid_panel;
 mod panel;
 mod stack_panel;

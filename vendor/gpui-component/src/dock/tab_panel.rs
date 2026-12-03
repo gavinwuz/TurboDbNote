@@ -10,10 +10,10 @@ use rust_i18n::t;
 
 use crate::{
     ActiveTheme, AxisExt, IconName, Placement, Selectable, Sizable, StyledExt,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     dock::PanelInfo,
     h_flex,
-    menu::{DropdownMenu, PopupMenu},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu},
     tab::{Tab, TabBar},
     v_flex,
 };
@@ -80,7 +80,6 @@ pub struct TabPanel {
     tab_bar_scroll_handle: ScrollHandle,
     tab_reveal_state: Option<(Vec<gpui::EntityId>, Option<gpui::EntityId>, u32)>,
     compact_tabs: bool,
-    collapsed_categories: std::collections::BTreeSet<SharedString>,
     tab_bar_width: f32,
     zoomed: bool,
     collapsed: bool,
@@ -163,8 +162,6 @@ impl Panel for TabPanel {
 }
 
 impl TabPanel {
-    pub const AUTO_GROUP_THRESHOLD: usize = 8;
-
     pub fn new(
         stack_panel: Option<WeakEntity<StackPanel>>,
         dock_area: WeakEntity<DockArea>,
@@ -180,7 +177,6 @@ impl TabPanel {
             tab_bar_scroll_handle: ScrollHandle::new(),
             tab_reveal_state: None,
             compact_tabs: false,
-            collapsed_categories: Default::default(),
             tab_bar_width: 880.,
             will_split_placement: None,
             zoomed: false,
@@ -676,19 +672,12 @@ impl TabPanel {
         let is_bottom_dock = bottom_dock_button.is_some();
 
         let panel_style = dock_area.read(cx).panel_style;
-        let grouped =
-            self.compact_tabs && self.visible_panels(cx).count() >= Self::AUTO_GROUP_THRESHOLD;
-        let mut categories: Vec<(SharedString, usize, Arc<dyn PanelView>)> = vec![];
-        for panel in self.visible_panels(cx) {
-            if let Some(label) = panel.tab_category(cx) {
-                if let Some((_, count, _)) = categories.iter_mut().find(|(key, _, _)| *key == label)
-                {
-                    *count += 1;
-                } else {
-                    categories.push((label, 1, panel));
-                }
-            }
-        }
+        let groups = super::tab_groups(cx);
+        let keys = self
+            .visible_panels(cx)
+            .filter_map(|p| p.tab_key(cx).map(|k| k.to_string()))
+            .collect::<Vec<_>>();
+        let order = groups.ordered(&keys);
         let mut displayed = self
             .panels
             .iter()
@@ -696,21 +685,26 @@ impl TabPanel {
             .filter(|(_, p)| p.visible(cx))
             .map(|(i, p)| (i, p.clone()))
             .collect::<Vec<_>>();
-        if grouped {
+        if self.compact_tabs {
             displayed.sort_by_key(|(_, p)| {
-                p.tab_category(cx)
-                    .and_then(|key| categories.iter().position(|(k, _, _)| *k == key))
-                    .map(|i| i + 1)
+                p.tab_key(cx)
+                    .and_then(|k| order.iter().position(|v| v == k.as_ref()))
                     .unwrap_or(0)
             });
-            displayed.retain(|(_, p)| {
-                state.active_panel.as_ref() == Some(p)
-                    || p.tab_category(cx)
-                        .is_none_or(|key| !self.collapsed_categories.contains(&key))
-            });
         }
+        let mut seen_groups = std::collections::BTreeSet::new();
         let visible_ids = displayed
             .iter()
+            .filter(|(_, p)| {
+                !self.compact_tabs
+                    || p.tab_key(cx)
+                        .and_then(|key| groups.group(key.as_ref()))
+                        .is_none_or(|g| {
+                            !g.collapsed
+                                || seen_groups.insert(g.id)
+                                || state.active_panel.as_ref() == Some(p)
+                        })
+            })
             .map(|(_, p)| p.view().entity_id())
             .collect::<Vec<_>>();
         let active_id = state.active_panel.as_ref().map(|p| p.view().entity_id());
@@ -725,48 +719,6 @@ impl TabPanel {
             self.tab_reveal_state = Some(reveal_state);
         }
         let visible_panels = displayed.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>();
-        let mut category_bar = h_flex().gap_1().px_1().flex_wrap();
-        if grouped {
-            for (label, count, panel) in categories {
-                let collapsed = self.collapsed_categories.contains(&label);
-                let selected = state
-                    .active_panel
-                    .as_ref()
-                    .is_some_and(|p| p.tab_category(cx).as_ref() == Some(&label));
-                let toggle = label.clone();
-                category_bar = category_bar.child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            Button::new(SharedString::from(format!("category-{label}")))
-                                .small()
-                                .ghost()
-                                .label(format!(
-                                    "{} {label} ({count})",
-                                    if collapsed { "▸" } else { "▾" }
-                                ))
-                                .when(selected, |b| b.bg(cx.theme().tab_active))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.collapsed_categories.remove(&toggle) {
-                                        this.collapsed_categories.insert(toggle.clone());
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("close-category-{label}")))
-                                .small()
-                                .ghost()
-                                .icon(IconName::Close)
-                                .tooltip(format!("{}: {label}", t!("Dock.Close")))
-                                .on_click(move |_, window, cx| {
-                                    panel.close_tab_category(window, cx)
-                                }),
-                        ),
-                );
-            }
-        }
-
         if !self.compact_tabs && visible_panels.len() == 1 && panel_style == PanelStyle::default() {
             let panel = visible_panels.get(0).unwrap();
 
@@ -857,67 +809,171 @@ impl TabPanel {
                         .children(bottom_dock_button),
                 )
             })
-            .children(displayed.iter().filter_map(|(ix, panel)| {
-                let ix = *ix;
-                let mut active = state.active_panel.as_ref() == Some(panel);
-                let droppable = self.collapsed;
+            .children(
+                displayed
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, (ix, panel))| {
+                        let ix = *ix;
+                        let mut active = state.active_panel.as_ref() == Some(panel);
+                        let droppable = self.collapsed;
 
-                if !panel.visible(cx) {
-                    return None;
-                }
+                        if !panel.visible(cx) {
+                            return None;
+                        }
 
-                // Always not show active tab style, if the panel is collapsed
-                if self.collapsed {
-                    active = false;
-                }
+                        // Always not show active tab style, if the panel is collapsed
+                        if self.collapsed {
+                            active = false;
+                        }
 
-                Some(
-                    Tab::default()
-                        .when(self.compact_tabs, |tab| {
-                            tab.underline()
-                                .accent_selected(true)
-                                .w(px(slot))
-                                .min_w(px(minimum))
-                                .px_2()
-                        })
-                        .when(!has_extend_dock_button && ix == 0, |this| {
-                            // Right 1px for avoid border overlap with the first tab
-                            this.right(px(1.))
-                        })
-                        .map(|this| {
-                            if let Some(tab_name) = panel.tab_name(cx) {
-                                this.child(tab_name)
-                            } else {
-                                this.child(panel.title(window, cx))
-                            }
-                        })
-                        .selected(active)
-                        .on_click(cx.listener({
-                            let is_collapsed = self.collapsed;
-                            let dock_area = self.dock_area.clone();
-                            move |view, _, window, cx| {
-                                view.set_active_ix(ix, window, cx);
+                        let group = panel
+                            .tab_key(cx)
+                            .and_then(|key| groups.group(key.as_ref()))
+                            .filter(|_| self.compact_tabs);
+                        let first = group.is_some_and(|g| {
+                            position == 0
+                                || displayed[position - 1]
+                                    .1
+                                    .tab_key(cx)
+                                    .and_then(|key| groups.group(key.as_ref()))
+                                    .is_none_or(|previous| previous.id != g.id)
+                        });
+                        if group.is_some_and(|g| g.collapsed) && !first && !active {
+                            return None;
+                        }
+                        let mut item = h_flex().h_full().flex_shrink_0();
+                        if let Some(g) = group.filter(|_| first) {
+                            let id = g.id;
+                            let label = format!(
+                                "{} {} ({})",
+                                if g.collapsed { "▸" } else { "▾" },
+                                g.name,
+                                displayed
+                                    .iter()
+                                    .filter(|(_, p)| p.tab_key(cx).is_some_and(|key| g
+                                        .members
+                                        .iter()
+                                        .any(|k| k == key.as_ref())))
+                                    .count()
+                            );
+                            let tooltip = displayed
+                                .iter()
+                                .filter(|(_, p)| {
+                                    p.tab_key(cx).is_some_and(|key| {
+                                        g.members.iter().any(|k| k == key.as_ref())
+                                    })
+                                })
+                                .map(|(_, p)| {
+                                    p.tab_key(cx)
+                                        .and_then(|key| {
+                                            cx.try_global::<super::TabGroupMenus>()
+                                                .map(|actions| (actions.1)(key.as_ref(), cx))
+                                        })
+                                        .unwrap_or_else(|| p.panel_name(cx).to_string())
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            item = item.child(
+                                Button::new(SharedString::from(format!("tab-group-{id}")))
+                                    .small()
+                                    .label(label)
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .color(
+                                                gpui::rgb(super::TAB_GROUP_COLORS[g.color % 6])
+                                                    .into(),
+                                            )
+                                            .hover(
+                                                gpui::rgb(super::TAB_GROUP_COLORS[g.color % 6])
+                                                    .into(),
+                                            )
+                                            .active(
+                                                gpui::rgb(super::TAB_GROUP_COLORS[g.color % 6])
+                                                    .into(),
+                                            )
+                                            .foreground(gpui::rgb(0xffffff).into()),
+                                    )
+                                    .tooltip(tooltip)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        let mut groups = super::tab_groups(cx);
+                                        if let Some(g) =
+                                            groups.groups.iter_mut().find(|g| g.id == id)
+                                        {
+                                            g.collapsed = !g.collapsed;
+                                        }
+                                        cx.set_global(groups);
+                                        cx.notify();
+                                    }))
+                                    .context_menu(move |menu, window, cx| {
+                                        panel_group_menu(menu, id, window, cx)
+                                    })
+                                    .open_on_hover(),
+                            );
+                        }
+                        if group.is_some_and(|g| g.collapsed) && !active {
+                            return Some(Tab::default().p_0().child(item));
+                        }
+                        Some(
+                            Tab::default().p_0().child(
+                                item.child(
+                                    Tab::default()
+                                        .when(self.compact_tabs, |tab| {
+                                            tab.underline()
+                                                .accent_selected(true)
+                                                .w(px(slot))
+                                                .min_w(px(minimum))
+                                                .px_2()
+                                        })
+                                        .when(!has_extend_dock_button && ix == 0, |this| {
+                                            // Right 1px for avoid border overlap with the first tab
+                                            this.right(px(1.))
+                                        })
+                                        .map(|this| {
+                                            if let Some(tab_name) = panel.tab_name(cx) {
+                                                this.child(tab_name)
+                                            } else {
+                                                this.child(panel.title(window, cx))
+                                            }
+                                        })
+                                        .when_some(group, |tab, g| {
+                                            tab.border_b_2().border_color(gpui::rgb(
+                                                super::TAB_GROUP_COLORS[g.color % 6],
+                                            ))
+                                        })
+                                        .selected(active)
+                                        .on_click(cx.listener({
+                                            let is_collapsed = self.collapsed;
+                                            let dock_area = self.dock_area.clone();
+                                            move |view, _, window, cx| {
+                                                view.set_active_ix(ix, window, cx);
 
-                                // Open dock if clicked on the collapsed bottom dock
-                                if is_bottom_dock && is_collapsed {
-                                    _ = dock_area.update(cx, |dock_area, cx| {
-                                        dock_area.toggle_dock(DockPlacement::Bottom, window, cx);
-                                    });
-                                }
-                            }
-                        }))
-                        .when(!droppable, |this| {
-                            this.when(state.draggable, |this| {
-                                this.on_drag(
-                                    DragPanel::new(panel.clone(), view.clone()),
-                                    |drag, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.new(|_| drag.clone())
-                                    },
-                                )
-                            })
-                            .when(state.droppable, |this| {
-                                this.drag_over::<DragPanel>(|this, _, _, cx| {
+                                                // Open dock if clicked on the collapsed bottom dock
+                                                if is_bottom_dock && is_collapsed {
+                                                    _ = dock_area.update(cx, |dock_area, cx| {
+                                                        dock_area.toggle_dock(
+                                                            DockPlacement::Bottom,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }
+                                        }))
+                                        .when(!droppable, |this| {
+                                            this.when(state.draggable, |this| {
+                                                this.on_drag(
+                                                    DragPanel::new(panel.clone(), view.clone()),
+                                                    |drag, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.new(|_| drag.clone())
+                                                    },
+                                                )
+                                            })
+                                            .when(
+                                                state.droppable,
+                                                |this| {
+                                                    this.drag_over::<DragPanel>(|this, _, _, cx| {
                                     this.rounded_l_none()
                                         .border_l_2()
                                         .border_r_0()
@@ -929,10 +985,14 @@ impl TabPanel {
                                         this.on_drop(drag, Some(ix), true, window, cx)
                                     },
                                 ))
-                            })
-                        }),
-                )
-            }))
+                                                },
+                                            )
+                                        }),
+                                ),
+                            ),
+                        )
+                    }),
+            )
             .last_empty_space(
                 // empty space to allow move to last tab right
                 div()
@@ -986,7 +1046,6 @@ impl TabPanel {
             .v_flex()
             .relative()
             .w_full()
-            .when(grouped, |row| row.child(category_bar))
             .child(bar)
             .when(self.compact_tabs, |row| {
                 row.child(
@@ -1396,5 +1455,13 @@ impl Render for TabPanel {
             .bg(cx.theme().background)
             .child(self.render_title_bar(&state, window, cx))
             .child(self.render_active_panel(&state, window, cx))
+    }
+}
+
+fn panel_group_menu(menu: PopupMenu, id: u64, _: &mut Window, cx: &mut App) -> PopupMenu {
+    if let Some(actions) = cx.try_global::<super::TabGroupMenus>() {
+        (actions.0)(menu, id, cx)
+    } else {
+        menu
     }
 }

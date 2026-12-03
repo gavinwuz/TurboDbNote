@@ -2419,6 +2419,20 @@
     "redis.preview.environment": "Environment",
     "redis.note.expiry_guard": "Expiry editing needs a fresh TIME/PTTL snapshot. Refresh the query or check account permissions.",
     "redis.note.result_stale": "Result is stale. Re-run the query before editing.",
-    "redis.write_applied": "Redis change applied. Refreshing the result."
+    "redis.write_applied": "Redis change applied. Refreshing the result.",
+    "tabs.group.new": "New group…",
+    "tabs.group.same_type": "Group tabs of the same type",
+    "tabs.group.join": "Join group",
+    "tabs.group.rename": "Rename group…",
+    "tabs.group.ungroup": "Ungroup and restore order",
+    "tabs.group.close": "Close group",
+    "tabs.group.name": "Group name",
+    "tabs.group.teal": "Teal",
+    "tabs.group.blue": "Blue",
+    "tabs.group.purple": "Purple",
+    "tabs.group.orange": "Orange",
+    "tabs.group.pink": "Pink",
+    "tabs.group.green": "Green",
+    "result.back_grid": "Back to table"
   }
 }

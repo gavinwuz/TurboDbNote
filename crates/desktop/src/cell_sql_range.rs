@@ -63,6 +63,10 @@ impl CellView {
         let Some(dialect) = turbodbn_services::sql_script::dialect(saved.profile.kind) else {
             return;
         };
+        self.query.cancel();
+        self.query.status = QueryStatus::Idle;
+        self.notice.clear();
+        self.failure_line = 1;
         let task_id = Uuid::new_v4();
         let started = std::time::Instant::now();
         self.operation = Some((task_id, started));
@@ -150,6 +154,12 @@ impl CellView {
                             crate::script_cell::ScriptEvent::Finished { run, success } => {
                                 if this.script_run_id == *run {
                                     this.script_running = false;
+                                    this.query.status = if *success {
+                                        QueryStatus::Completed
+                                    } else {
+                                        QueryStatus::Idle
+                                    };
+                                    this.notice.clear();
                                     this.finish_batch(*success, cx);
                                     cx.notify();
                                 }

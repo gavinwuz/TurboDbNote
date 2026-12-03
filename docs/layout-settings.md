@@ -226,4 +226,7 @@ Redis 值页的双击、F2、右键编辑复用类型专属编辑器，不套用
 
 页签更多菜单分为“当前页面／已打开页面”，当前页置顶且不重复；搜索保持分组，顶部页签顺序不变。内容区主动鼠标点击及 F2／F5／Ctrl+Enter 等操作重新请求最小滚动定位，不在文字输入、悬停和后台完成时持续拉回。右键可按 Note、数据／Redis Key、结构／ER／索引关闭当前窗格内对应类型，继续处理未保存草稿；设置及固定工具页不归入这些类型。已接入独立窗口的 Note、表数据、Redis Key、ER／表卡片支持拖出原窗口后松开创建窗口，复用原实体和会话，关闭后放回；执行中、有弹窗及不支持的编辑器保留原页并提示。Windows 单机窗口拖出及返回已验证；物理双屏、不同 DPI 跨屏和 Linux 拖出仍待验收。
 
-中间分栏达到 8 个可见页签时，按笔记、数据／Redis Key、结构／ER／索引自动分组；组内保留原顺序，折叠仅隐藏非当前页的页签标题，内容实体与草稿继续保留。组头显示数量并支持整组关闭，沿用现有草稿、待提交结果和固定工具页签保护。折叠状态仅在当前分栏运行期保留。更多菜单单列当前页面，其它页签按类型进入子菜单并支持搜索；左右关闭按分组后的逻辑顺序处理。
+中间页签默认不自动分组；右键新建／加入命名分组，或将当前栏同类型页签归组。分组标签与页签同排，支持颜色、展开／收缩、取消分组恢复顺序及草稿保护的整组关闭；名称、颜色与收缩状态随布局保存。更多菜单单列当前页面，按实际分组与未分组展示。
+# Inline tab groups
+
+Center tabs keep their original order until explicitly grouped from a tab context menu. Create or join a named group, or collect tabs of the same type in the current pane. Group labels share the tab row; clicking a label collapses or expands its members without closing pages. Names, six preset colors and collapsed state are saved with the workspace layout. The group context menu lists its pages and provides rename, color, ungroup and guarded closing actions. Ungrouping restores the original relative order; pages opened later remain available. The overflow menu keeps the current page separate and lists actual groups and ungrouped pages.

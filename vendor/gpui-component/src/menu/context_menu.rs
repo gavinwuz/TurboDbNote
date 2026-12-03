@@ -33,6 +33,7 @@ pub struct ContextMenu<E: ParentElement + Styled + Sized> {
     // This is not in use, just for style refinement forwarding.
     _ignore_style: StyleRefinement,
     anchor: Corner,
+    open_on_hover: bool,
 }
 
 impl<E: ParentElement + Styled> ContextMenu<E> {
@@ -43,8 +44,14 @@ impl<E: ParentElement + Styled> ContextMenu<E> {
             element: Some(element),
             menu: None,
             anchor: Corner::TopLeft,
+            open_on_hover: false,
             _ignore_style: StyleRefinement::default(),
         }
+    }
+
+    pub fn open_on_hover(mut self) -> Self {
+        self.open_on_hover = true;
+        self
     }
 
     /// Build the context menu using the given builder function.
@@ -157,6 +164,7 @@ impl<E: ParentElement + Styled + IntoElement + 'static> Element for ContextMenu<
                     let shared_state = state.shared_state.borrow();
                     (shared_state.position, shared_state.open)
                 };
+                let hover_menu = this.open_on_hover;
                 let menu_view = state.shared_state.borrow().menu_view.clone();
                 let mut menu_element = None;
                 if open {
@@ -172,7 +180,7 @@ impl<E: ParentElement + Styled + IntoElement + 'static> Element for ContextMenu<
                                     div()
                                         .w(window.bounds().size.width)
                                         .h(window.bounds().size.height)
-                                        .occlude()
+                                        .when(!hover_menu, |view| view.occlude())
                                         .child(
                                             anchored()
                                                 .position(position)
@@ -180,9 +188,10 @@ impl<E: ParentElement + Styled + IntoElement + 'static> Element for ContextMenu<
                                                 .anchor(anchor)
                                                 .when_some(menu_view, |this, menu| {
                                                     // Focus the menu, so that can be handle the action.
-                                                    if !menu
-                                                        .focus_handle(cx)
-                                                        .contains_focused(window, cx)
+                                                    if !hover_menu
+                                                        && !menu
+                                                            .focus_handle(cx)
+                                                            .contains_focused(window, cx)
                                                     {
                                                         menu.focus_handle(cx).focus(window);
                                                     }
@@ -248,6 +257,7 @@ impl<E: ParentElement + Styled + IntoElement + 'static> Element for ContextMenu<
 
         // Take the builder before setting up element state to avoid borrow issues
         let builder = self.menu.clone();
+        let hover = self.open_on_hover;
 
         self.with_element_state(
             id.unwrap(),
@@ -256,6 +266,43 @@ impl<E: ParentElement + Styled + IntoElement + 'static> Element for ContextMenu<
             |_view, state: &mut ContextMenuState, window, _| {
                 let shared_state = state.shared_state.clone();
 
+                if hover {
+                    let shared = shared_state.clone();
+                    let build = builder.clone();
+                    window.on_mouse_event(
+                        move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                            if !phase.bubble()
+                                || !bounds.contains(&event.position)
+                                || shared.borrow().open
+                            {
+                                return;
+                            }
+                            let build = build.clone();
+                            let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+                                if let Some(f) = &build {
+                                    f(menu, window, cx)
+                                } else {
+                                    menu
+                                }
+                            });
+                            let shared_dismiss = shared.clone();
+                            let subscription = window.subscribe(
+                                &menu,
+                                cx,
+                                move |_, _: &DismissEvent, window, _| {
+                                    shared_dismiss.borrow_mut().open = false;
+                                    window.refresh();
+                                },
+                            );
+                            let mut state = shared.borrow_mut();
+                            state.position = gpui::point(bounds.left(), bounds.bottom());
+                            state.open = true;
+                            state.menu_view = Some(menu);
+                            state._subscription = Some(subscription);
+                            window.refresh();
+                        },
+                    );
+                }
                 // When right mouse click, to build content menu, and show it at the mouse position.
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     if phase.bubble()

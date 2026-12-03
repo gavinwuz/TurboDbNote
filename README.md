@@ -225,6 +225,6 @@ Modern MySQL without an external client now uses the internal protocol for conne
 
 Redis-bound Note cells support bounded read-only commands, typed Key query generation and cursor/range paging. Key expiry displays days and offers confirmed editing with duration units and common presets; script permissions are required, and Redis cluster scope remains the connected node.
 
-Crowded center panes automatically group tabs into Notes, Data/Redis Keys and Structure/ER/Indexes. Groups can collapse or close using existing draft guards; the current page remains separately accessible in the overflow menu, with category submenus for other opened pages.
+Center tabs remain ungrouped until explicitly organized from their context menu. Create or join a named, colored inline group, or group tabs of the same type in the current pane. Collapse without closing pages; ungroup to restore original order. The overflow menu keeps the current page separate and lists actual groups.
 
 Redis Note results show type and TTL attributes, with per-Key TTL in MGET. Read/write mode enables confirmed value/member/expiry editing; Admin adds bounded snapshot-checked Key deletion. Typed commands remain read-only, and stale or uncertain writes require a fresh query.

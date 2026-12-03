@@ -47,6 +47,102 @@ pub(super) fn readonly(columns: &[String]) -> GridSource {
         complete_row: false,
     }
 }
+/// Display metadata is independent of the stricter editable-row ownership checks.
+pub(super) async fn display_info(
+    c: &mut impl Access,
+    kind: DatabaseKind,
+    database: &str,
+    sql: &str,
+    columns: &[String],
+) -> Result<GridSource, String> {
+    let mut result = readonly(columns);
+    let Statement::Query(query) = parse(kind, sql)? else {
+        return Ok(result);
+    };
+    if query.with.is_some() {
+        return Ok(result);
+    }
+    let ast::SetExpr::Select(select) = query.body.as_ref() else {
+        return Ok(result);
+    };
+    let relations = select
+        .from
+        .iter()
+        .flat_map(|from| {
+            std::iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation))
+        })
+        .collect::<Vec<_>>();
+    if relations.len() > 8 {
+        return Ok(result);
+    }
+    let mut sources = Vec::new();
+    for relation in relations {
+        let ast::TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } = relation
+        else {
+            return Ok(result);
+        };
+        let parts = name
+            .0
+            .iter()
+            .map(|p| match p {
+                ast::ObjectNamePart::Identifier(id) => Some(identifier(kind, id)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(parts) = parts else {
+            return Ok(result);
+        };
+        let object = resolved_object(c, kind, database, &parts).await?;
+        let schema = workbench::schema(c, kind, database, &object, false).await?;
+        sources.push((
+            alias.as_ref().map(|a| identifier(kind, &a.name)),
+            parts,
+            schema,
+        ));
+    }
+    if select.projection.len() != columns.len() {
+        return Ok(result);
+    }
+    for (index, item) in select.projection.iter().enumerate() {
+        let expr = match item {
+            ast::SelectItem::UnnamedExpr(expr) | ast::SelectItem::ExprWithAlias { expr, .. } => {
+                expr
+            }
+            _ => continue,
+        };
+        let ids = match expr {
+            Expr::Identifier(id) => vec![identifier(kind, id)],
+            Expr::CompoundIdentifier(ids) => ids.iter().map(|id| identifier(kind, id)).collect(),
+            _ => continue,
+        };
+        let Some(name) = ids.last() else {
+            continue;
+        };
+        let qualifier = &ids[..ids.len() - 1];
+        let candidates = sources
+            .iter()
+            .filter(|(alias, parts, _)| {
+                qualifier.is_empty()
+                    || alias.as_ref().is_some_and(|a| qualifier == [a.clone()])
+                    || qualifier == parts
+                    || qualifier == &parts[parts.len() - 1..]
+            })
+            .flat_map(|(_, _, schema)| schema.columns.iter().filter(|column| &column.name == name))
+            .collect::<Vec<_>>();
+        if candidates.len() == 1 {
+            let mut column = candidates[0].clone();
+            column.name = columns[index].clone();
+            column.primary = false;
+            result.schema.columns[index] = column;
+        }
+    }
+    Ok(result)
+}
 fn simple_select(stmt: &Statement) -> Option<(&ast::Select, &ast::ObjectName)> {
     let Statement::Query(q) = stmt else {
         return None;
@@ -487,6 +583,24 @@ mod tests {
         });
     }
     #[test]
+    fn script_rowsets_keep_column_metadata_without_enabling_edits() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            use sqlx::Connection;
+            let mut db=sqlx::SqliteConnection::connect("sqlite::memory:").await.unwrap();
+            sqlx::raw_sql("CREATE TABLE t(id INTEGER PRIMARY KEY,name TEXT); INSERT INTO t VALUES(1,'one');").execute(&mut db).await.unwrap();
+            for sql in ["SELECT * FROM t", "SELECT a.id,a.name FROM t a JOIN t b ON a.id=b.id"] {
+                let plan=prepare_script(&mut db,DatabaseKind::Sqlite,"main","3",sql).await.unwrap();
+                let result=execute_script(&mut db,DatabaseKind::Sqlite,"main","3",&plan,false).await.unwrap();
+                let grid=result.grid.unwrap();
+                assert!(!grid.editable);
+                assert!(!grid.complete_row);
+                assert_eq!(grid.schema.columns.len(),2);
+                assert_ne!(grid.schema.columns[0].data_type,"unknown");
+                assert_ne!(grid.schema.columns[1].data_type,"unknown");
+            }
+        });
+    }
+    #[test]
     fn joins_aggregates_aliases_and_missing_keys_never_enable_result_writes() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             use sqlx::Connection;
@@ -495,7 +609,15 @@ mod tests {
             for sql in ["SELECT a.id,a.name FROM t a JOIN t b ON a.id=b.id", "SELECT count(*) AS id FROM t", "SELECT DISTINCT id,name FROM t", "SELECT name FROM t", "SELECT id AS other,name FROM t", "SELECT id,id FROM t"] {
                 let plan=prepare(&mut db,DatabaseKind::Sqlite,"main","3",sql).await.unwrap();
                 let result=execute(&mut db,DatabaseKind::Sqlite,"main","3",&plan,false,(0,20)).await.unwrap();
-                assert!(!result.grid.unwrap().editable,"{sql}");
+                let grid=result.grid.unwrap();
+                assert!(!grid.editable,"{sql}");
+                if sql.starts_with("SELECT a.id") || sql.starts_with("SELECT id AS other") {
+                    assert_ne!(grid.schema.columns[0].data_type,"unknown");
+                    assert_ne!(grid.schema.columns[1].data_type,"unknown");
+                    assert_eq!(grid.schema.columns[0].name,result.rows.columns[0]);
+                    assert!(!grid.schema.columns[0].primary);
+                }
+                if sql.starts_with("SELECT count") {assert_eq!(grid.schema.columns[0].data_type,"unknown");}
                 let commit=GridAction::Commit{columns:result.rows.columns,ddl:String::new(),changes:vec![]};
                 assert!(grid_request(&mut db,DatabaseKind::Sqlite,"main","3",&plan,true,&commit).await.is_err());
             }

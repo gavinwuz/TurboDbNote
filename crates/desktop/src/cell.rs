@@ -1918,7 +1918,8 @@ impl CellView {
                                 match result {
                                     Ok(OperationResult::Workbench(reply)) => match *reply {
                                         Reply::NotePrepared(plan) if prepare => {
-                                            this.query.complete(token, Ok(()));
+                                            if !this.query.complete(token, Ok(())) { return; }
+                                            this.notice.clear();
                                             if let Some((id, started)) = this.operation.take() {
                                                 this.log(
                                                     id,
@@ -1949,7 +1950,8 @@ impl CellView {
                                                 for row in &mut result.rows.values {if let Some(v)=row.get_mut(2) && let Some(ttl)=v.as_ref().and_then(|s|s.parse::<i64>().ok()) {*v=Some(match ttl{-1=>t(cx,"redis.note.persistent").to_string(),-2=>t(cx,"redis.note.missing").to_string(),-3=>t(cx,"redis.note.ttl_unknown").to_string(),_=>crate::duration::redis_duration(ttl,cx).to_string()});}}
                                             }
 
-                                            this.query.complete(token, Ok(()));
+                                            if !this.query.complete(token, Ok(())) { return; }
+                                            this.notice.clear();
                                             this.last_revision = revision;
                                             this.last_offset = result.offset;
                                             this.more = result.more;
@@ -3840,7 +3842,10 @@ impl Render for CellView {
                     ),
             );
         }
-        if let QueryStatus::Failed(_) = &self.query.status {
+        if let QueryStatus::Failed(_) = &self.query.status
+            && self.batch_view.is_none()
+            && self.batch_preparing.is_none()
+        {
             body = body.child(
                 div()
                     .v_flex()

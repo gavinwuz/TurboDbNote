@@ -2419,6 +2419,20 @@
     "redis.preview.environment": "环境",
     "redis.note.expiry_guard": "修改 TTL 需要最新的 TIME／PTTL 快照，请重新查询或检查账号权限。",
     "redis.note.result_stale": "结果已失效，请重新执行查询后再操作。",
-    "redis.write_applied": "Redis 修改已生效，正在刷新结果。"
+    "redis.write_applied": "Redis 修改已生效，正在刷新结果。",
+    "tabs.group.new": "新建分组…",
+    "tabs.group.same_type": "将同类型页签归为一组",
+    "tabs.group.join": "加入分组",
+    "tabs.group.rename": "重命名分组…",
+    "tabs.group.ungroup": "取消分组并恢复顺序",
+    "tabs.group.close": "关闭整组",
+    "tabs.group.name": "分组名称",
+    "tabs.group.teal": "青色",
+    "tabs.group.blue": "蓝色",
+    "tabs.group.purple": "紫色",
+    "tabs.group.orange": "橙色",
+    "tabs.group.pink": "粉色",
+    "tabs.group.green": "绿色",
+    "result.back_grid": "返回表格"
   }
 }

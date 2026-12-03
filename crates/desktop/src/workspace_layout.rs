@@ -152,6 +152,13 @@ impl Workspace {
                 self.activate_center(&name, cx);
                 return;
             }
+            LayoutAction::SelectGrouped(name) => {
+                let groups = gpui_component::dock::tab_groups(cx);
+                self.select_note(&name, window, cx);
+                cx.set_global(groups);
+                cx.refresh_windows();
+                return;
+            }
             LayoutAction::Select(name) => {
                 if let Some(handle) = self.detached.get(&name).copied() {
                     let _ = handle.update(cx, |_, window, _| window.activate_window());
@@ -324,6 +331,8 @@ pub(super) struct SavedTab {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct CenterLayout {
     #[serde(default)]
+    tab_groups: gpui_component::dock::TabGroups,
+    #[serde(default)]
     tables: Vec<SavedTab>,
     #[serde(default)]
     permissions: Vec<crate::database::PermissionBookmark>,
@@ -334,7 +343,15 @@ struct CenterLayout {
 }
 impl CenterLayout {
     fn valid(&self) -> bool {
-        self.note_views.len() <= 48
+        self.tab_groups.groups.len() <= 128
+            && self.tab_groups.original.len() <= 2048
+            && self.tab_groups.groups.iter().all(|g| {
+                !g.name.trim().is_empty()
+                    && g.name.len() <= 160
+                    && g.members.len() <= 2048
+                    && g.color < 6
+            })
+            && self.note_views.len() <= 48
             && self.note_views.iter().all(|(key, owner)| {
                 key.starts_with("note-view-")
                     && owner.starts_with("note-")
@@ -529,6 +546,7 @@ impl Workspace {
                     this.layout_ready = true;
                     match result {
                         Ok(layout) => {
+                            cx.set_global(layout.tab_groups.clone());
                             this.pending_table_restore = layout.tables;
                             this.restored_note_views = layout.note_views;
                             let notes = this
@@ -610,6 +628,7 @@ impl Workspace {
                 }),
         );
         let layout = CenterLayout {
+            tab_groups: gpui_component::dock::tab_groups(cx),
             note_views: self
                 .note_views
                 .iter()
@@ -923,6 +942,7 @@ mod tests {
     fn stored_layout_rejects_duplicate_tabs_and_fixed_tools() {
         assert!(
             CenterLayout {
+                tab_groups: Default::default(),
                 groups: vec![vec!["note-a".into()], vec![]],
                 tables: vec![],
                 permissions: vec![],
@@ -933,6 +953,7 @@ mod tests {
         );
         assert!(
             !CenterLayout {
+                tab_groups: Default::default(),
                 groups: vec![vec!["note-a".into()], vec!["note-a".into()]],
                 tables: vec![],
                 permissions: vec![],
@@ -943,6 +964,7 @@ mod tests {
         );
         assert!(
             !CenterLayout {
+                tab_groups: Default::default(),
                 groups: vec![vec!["schema".into()]],
                 tables: vec![],
                 permissions: vec![],
@@ -953,6 +975,7 @@ mod tests {
         );
         assert!(
             !CenterLayout {
+                tab_groups: Default::default(),
                 groups: vec![vec![]; 5],
                 tables: vec![],
                 permissions: vec![],

@@ -99,6 +99,7 @@ pub struct TableView {
     _pane_focus: Subscription,
     compare_subscription: Option<Subscription>,
     restored: bool,
+    restore_auto_attempted: bool,
     restore_connection: Option<Subscription>,
     restored_comparison: Option<[OpenTable; 2]>,
     compare_view: Option<Entity<crate::table_compare::Comparison>>,
@@ -128,6 +129,7 @@ pub struct TableView {
     redis_toolbar_scroll: ScrollHandle,
     document: Option<Entity<crate::result_document::ResultDocument>>,
     json_mode: bool,
+    cell_detail: bool,
     key: String,
     source: WeakEntity<DatabaseView>,
     target: OpenTable,
@@ -533,6 +535,7 @@ impl TableView {
             _lifetime: crate::lifecycle::Guard::new(crate::lifecycle::Kind::TableView),
             compare_subscription: None,
             restored: false,
+            restore_auto_attempted: false,
             restore_connection: None,
             restored_comparison: None,
             compare_view: None,
@@ -562,6 +565,7 @@ impl TableView {
             redis_toolbar_scroll: ScrollHandle::new(),
             document: None,
             json_mode: false,
+            cell_detail: false,
             grid_state,
             options: PageOptions {
                 page_size,
@@ -1185,6 +1189,7 @@ impl TableView {
             return;
         }
         let mut rows = self.display_rows();
+        self.cell_detail = cell.is_some();
         if let Some((r, c)) = cell {
             let Some(value) = rows.values.get(r).and_then(|row| row.get(c)).cloned() else {
                 return;
@@ -1207,6 +1212,7 @@ impl TableView {
                     this.show_document(None, window, cx);
                 } else {
                     this.json_mode = false;
+                    this.cell_detail = false;
                     this.document = None;
                     cx.notify();
                 }
@@ -1251,7 +1257,52 @@ impl TableView {
         if self.json_mode
             && let Some(document) = &self.document
         {
-            document.clone().into_any_element()
+            if self.cell_detail {
+                use gpui_component::resizable::{h_resizable, resizable_panel};
+                let owner = cx.entity().downgrade();
+                h_resizable(("cell-detail", cx.entity_id()))
+                    .child(
+                        resizable_panel()
+                            .child(div().size_full().min_w_0().min_h_0().child(self.grid(cx))),
+                    )
+                    .child(
+                        resizable_panel().child(
+                            div()
+                                .size_full()
+                                .v_flex()
+                                .min_w_0()
+                                .min_h_0()
+                                .border_l_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .justify_between()
+                                        .px_2()
+                                        .py_1()
+                                        .child(t(cx, "result.full_value"))
+                                        .child(
+                                            Button::new("close-cell-detail")
+                                                .ghost()
+                                                .icon(IconName::ArrowLeft)
+                                                .label(t(cx, "result.back_grid"))
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = owner.update(cx, |this, cx| {
+                                                        this.cell_detail = false;
+                                                        this.json_mode = false;
+                                                        this.document = None;
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        ),
+                                )
+                                .child(div().flex_1().min_h_0().min_w_0().child(document.clone())),
+                        ),
+                    )
+                    .into_any_element()
+            } else {
+                document.clone().into_any_element()
+            }
         } else {
             self.grid(cx)
         }
@@ -2197,6 +2248,16 @@ impl Focusable for TableView {
     }
 }
 impl Panel for TableView {
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if active && self.restored && !self.restore_auto_attempted {
+            self.restore_auto_attempted = true;
+            cx.defer_in(window, |this, window, cx| this.resume_restored(window, cx));
+        }
+    }
+
+    fn tab_key(&self, _: &App) -> Option<SharedString> {
+        Some(self.key.clone().into())
+    }
     fn tab_category(&self, cx: &App) -> Option<SharedString> {
         Some(t(
             cx,

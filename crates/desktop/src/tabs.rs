@@ -16,6 +16,7 @@ pub enum CloseMode {
     Notes,
     Data,
     Structure,
+    Group(u64),
 }
 #[derive(Clone)]
 pub struct CloseTabs {
@@ -28,6 +29,7 @@ pub enum LayoutAction {
     Detach(String),
     Activate(String),
     Select(String),
+    SelectGrouped(String),
     Restore(String),
     MoveTo {
         name: String,
@@ -148,6 +150,7 @@ pub fn targets<T: AsRef<str> + Clone>(names: &[T], name: &str, mode: CloseMode) 
         .enumerate()
         .filter_map(|(i, name)| {
             let keep = match mode {
+                CloseMode::Group(_) => false,
                 CloseMode::Current => i == index,
                 CloseMode::Others => i != index,
                 CloseMode::Right => i > index,
@@ -224,6 +227,16 @@ pub fn title(
             },
         )
         .on_drop(move |drag: &TabDrag, _, cx| {
+            let mut groups = gpui_component::dock::tab_groups(cx);
+            if let Some(id) = groups.group(&drop_name).map(|g| g.id) {
+                groups.assign(std::slice::from_ref(&drag.name), id);
+            } else {
+                for group in &mut groups.groups {
+                    group.members.retain(|key| key != &drag.name);
+                }
+                groups.groups.retain(|g| !g.members.is_empty());
+            }
+            group_commit(groups, cx);
             layout(
                 LayoutAction::Move {
                     from: drag.name.clone(),
@@ -249,6 +262,7 @@ pub fn title(
 }
 pub(crate) fn close_menu(mut menu: PopupMenu, name: String, cx: &App) -> PopupMenu {
     if !is_fixed(&name) {
+        menu = grouping_menu(menu, &name, cx);
         let detached_name = name.clone();
         menu = menu.item(
             PopupMenuItem::new(t(cx, "tabs.detach"))
@@ -486,26 +500,9 @@ pub(crate) fn type_key(name: &str) -> &'static str {
     }
 }
 pub(crate) fn presentation_order(names: &[String]) -> Vec<String> {
-    if names.len() < gpui_component::dock::TabPanel::AUTO_GROUP_THRESHOLD {
-        return names.to_vec();
-    }
-    let mut groups = Vec::new();
-    for n in names {
-        let key = type_key(n);
-        if key != "tabs.type.other" && !groups.contains(&key) {
-            groups.push(key);
-        }
-    }
-    let mut result = names.to_vec();
-    result.sort_by_key(|n| {
-        groups
-            .iter()
-            .position(|k| *k == type_key(n))
-            .map(|i| i + 1)
-            .unwrap_or(0)
-    });
-    result
+    names.to_vec()
 }
+
 pub(crate) fn opened_notes(
     mut menu: PopupMenu,
     origin: &str,
@@ -526,22 +523,38 @@ pub(crate) fn opened_notes(
         window,
         cx,
     );
-    for key in [
-        "tabs.type.notes",
-        "tabs.type.data",
-        "tabs.type.structure",
-        "tabs.type.other",
-    ] {
+    let groups = gpui_component::dock::tab_groups(cx);
+    for group in &groups.groups {
         let members = notes
             .iter()
-            .filter(|n| n.key != origin && type_key(&n.key) == key)
+            .filter(|n| n.key != origin && group.members.contains(&n.key))
             .cloned()
             .collect::<Vec<_>>();
-        if members.is_empty() {
-            continue;
+        if !members.is_empty() {
+            menu = page_submenu(
+                menu,
+                format!("{} ({})", group.name, members.len()),
+                members,
+                origin.to_owned(),
+                window,
+                cx,
+            );
         }
-        let label = format!("{} ({})", t(cx, key), members.len());
-        menu = page_submenu(menu, label, members, origin.to_owned(), window, cx);
+    }
+    let members = notes
+        .iter()
+        .filter(|n| n.key != origin && groups.group(&n.key).is_none())
+        .cloned()
+        .collect::<Vec<_>>();
+    if !members.is_empty() {
+        menu = page_submenu(
+            menu,
+            t(cx, "dbwork.ungrouped").to_string(),
+            members,
+            origin.to_owned(),
+            window,
+            cx,
+        );
     }
     menu.min_w(px(300.)).max_h(px(420.))
 }
@@ -624,42 +637,267 @@ fn opened_row(mut menu: PopupMenu, note: OpenNote, origin: &str, cx: &App) -> Po
     menu
 }
 
+fn group_commit(groups: gpui_component::dock::TabGroups, cx: &mut App) {
+    cx.set_global(groups);
+    cx.refresh_windows();
+}
+fn grouping_menu(mut menu: PopupMenu, name: &str, cx: &App) -> PopupMenu {
+    let name = name.to_string();
+    let key = name.clone();
+    menu = menu.item(
+        PopupMenuItem::new(t(cx, "tabs.group.new"))
+            .on_click(move |_, window, cx| group_name_dialog(None, key.clone(), window, cx)),
+    );
+    let key = name.clone();
+    menu = menu.item(PopupMenuItem::new(t(cx, "tabs.group.same_type")).on_click(
+        move |_, _, cx| {
+            let order = cx
+                .global::<TabRouter>()
+                .3
+                .iter()
+                .find(|g| g.contains(&key))
+                .cloned()
+                .unwrap_or_default();
+            let keys = order
+                .iter()
+                .filter(|n| !is_fixed(n) && type_key(n) == type_key(&key))
+                .cloned()
+                .collect();
+            let mut groups = gpui_component::dock::tab_groups(cx);
+            groups.create(t(cx, type_key(&key)).to_string(), keys, &order);
+            group_commit(groups, cx);
+        },
+    ));
+    for group in gpui_component::dock::tab_groups(cx).groups {
+        let id = group.id;
+        let key = name.clone();
+        menu = menu.item(
+            PopupMenuItem::new(format!("{} · {}", t(cx, "tabs.group.join"), group.name)).on_click(
+                move |_, _, cx| {
+                    let mut g = gpui_component::dock::tab_groups(cx);
+                    g.assign(std::slice::from_ref(&key), id);
+                    group_commit(g, cx);
+                },
+            ),
+        );
+    }
+    if let Some(group) = gpui_component::dock::tab_groups(cx).group(&name) {
+        menu = group_menu(menu, group.id, cx);
+    }
+    menu.separator()
+}
+pub(crate) fn group_menu(mut menu: PopupMenu, id: u64, cx: &App) -> PopupMenu {
+    let Some(group) = gpui_component::dock::tab_groups(cx)
+        .groups
+        .into_iter()
+        .find(|g| g.id == id)
+    else {
+        return menu;
+    };
+    let key = group.members.first().cloned().unwrap_or_default();
+    for key in group
+        .members
+        .iter()
+        .filter(|key| cx.global::<TabRouter>().2.iter().any(|n| &n.key == *key))
+    {
+        let title = group_title(key, cx);
+        let key = key.clone();
+        menu = menu.item(
+            PopupMenuItem::new(title)
+                .icon(
+                    cx.global::<TabRouter>()
+                        .2
+                        .iter()
+                        .find(|n| n.key == key)
+                        .map(|n| n.icon.clone())
+                        .unwrap_or(IconName::File),
+                )
+                .on_click(move |_, _, cx| layout(LayoutAction::SelectGrouped(key.clone()), cx)),
+        );
+    }
+    menu = menu.separator();
+
+    menu = menu.item(
+        PopupMenuItem::new(t(cx, "tabs.group.rename"))
+            .on_click(move |_, window, cx| group_name_dialog(Some(id), key.clone(), window, cx)),
+    );
+    menu = menu.item(PopupMenuItem::element(move |_, cx| {
+        let selected = gpui_component::dock::tab_groups(cx)
+            .groups
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.color);
+        div()
+            .h_flex()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .children(
+                [
+                    "tabs.group.teal",
+                    "tabs.group.blue",
+                    "tabs.group.purple",
+                    "tabs.group.orange",
+                    "tabs.group.pink",
+                    "tabs.group.green",
+                ]
+                .iter()
+                .enumerate()
+                .map(|(color, label)| {
+                    let tint = rgb(gpui_component::dock::TAB_GROUP_COLORS[color]);
+                    div()
+                        .id(SharedString::from(format!("group-color-{id}-{color}")))
+                        .w(px(24.))
+                        .h(px(24.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(if selected == Some(color) {
+                            tint.into()
+                        } else {
+                            cx.theme().transparent
+                        })
+                        .p(px(3.))
+                        .child(div().size_full().rounded_full().bg(tint))
+                        .tooltip({
+                            let label = t(cx, label);
+                            move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(label.clone())
+                                    .build(window, cx)
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            let mut groups = gpui_component::dock::tab_groups(cx);
+                            if let Some(g) = groups.groups.iter_mut().find(|g| g.id == id) {
+                                g.color = color;
+                            }
+                            group_commit(groups, cx);
+                        })
+                }),
+            )
+            .into_any_element()
+    }));
+    menu = menu.item(
+        PopupMenuItem::new(t(cx, "tabs.group.ungroup")).on_click(move |_, _, cx| {
+            let mut g = gpui_component::dock::tab_groups(cx);
+            g.groups.retain(|g| g.id != id);
+            let original = g.original.clone();
+            let panes = cx.global::<TabRouter>().3.clone();
+            for pane in panes {
+                for key in original.iter().filter(|k| pane.contains(k)).rev() {
+                    layout(
+                        LayoutAction::Reorder {
+                            name: key.clone(),
+                            position: MovePosition::First,
+                        },
+                        cx,
+                    );
+                }
+            }
+            group_commit(g, cx);
+        }),
+    );
+    menu.item(
+        PopupMenuItem::new(t(cx, "tabs.group.close")).on_click(move |_, _, cx| {
+            let g = gpui_component::dock::tab_groups(cx);
+            if let Some(g) = g.groups.iter().find(|g| g.id == id)
+                && let Some(key) = g.members.first()
+            {
+                send(key.clone(), CloseMode::Group(id), cx);
+            }
+        }),
+    )
+}
+fn group_name_dialog(id: Option<u64>, key: String, window: &mut Window, cx: &mut App) {
+    use gpui_component::{
+        WindowExt,
+        input::{Input, InputState},
+    };
+    let groups = gpui_component::dock::tab_groups(cx);
+    let value = id
+        .and_then(|id| groups.groups.iter().find(|g| g.id == id))
+        .map(|g| g.name.clone())
+        .unwrap_or_else(|| t(cx, type_key(&key)).to_string());
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let field = input.clone();
+        let key = key.clone();
+        dialog
+            .title(t(cx, "tabs.group.name"))
+            .child(Input::new(&input).cleanable(true))
+            .footer(move |_, _, _, cx| {
+                let field = field.clone();
+                let key = key.clone();
+                vec![
+                    crate::feedback::footer_actions()
+                        .child(crate::feedback::close_button(cx))
+                        .child(
+                            Button::new("save-tab-group")
+                                .primary()
+                                .label(t(cx, "feedback.confirm"))
+                                .on_click(move |_, window, cx| {
+                                    let name = field
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .chars()
+                                        .take(40)
+                                        .collect::<String>();
+                                    if name.is_empty() {
+                                        return;
+                                    }
+                                    let mut groups = gpui_component::dock::tab_groups(cx);
+                                    if let Some(id) = id {
+                                        if let Some(g) =
+                                            groups.groups.iter_mut().find(|g| g.id == id)
+                                        {
+                                            g.name = name;
+                                        }
+                                    } else {
+                                        let order = cx
+                                            .global::<TabRouter>()
+                                            .3
+                                            .iter()
+                                            .find(|g| g.contains(&key))
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        groups.create(name, vec![key.clone()], &order);
+                                    }
+                                    group_commit(groups, cx);
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .into_any_element(),
+                ]
+            })
+    });
+}
+
+pub(crate) fn group_title(key: &str, cx: &App) -> String {
+    cx.try_global::<TabRouter>()
+        .and_then(|r| r.2.iter().find(|n| n.key == key))
+        .map(|n| n.title.clone())
+        .unwrap_or_else(|| key.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     #[::core::prelude::v1::test]
-    fn grouped_order_preserves_members_and_close_direction() {
-        let data_a = r#"["data","id","db","","a","Grid",1]"#.to_string();
-        let data_b = r#"["data","id","db","","b","Grid",1]"#.to_string();
-        let er = r#"["data","id","db","","a","Er",1]"#.to_string();
-        let names = vec![
-            "notebook".into(),
-            data_a.clone(),
-            "note-a".into(),
-            er.clone(),
-            data_b.clone(),
-            "note-b".into(),
-            "settings".into(),
-            "note-c".into(),
-        ];
-        let ordered = super::presentation_order(&names);
-        assert_eq!(
-            ordered,
-            vec![
-                "notebook".to_string(),
-                "settings".to_string(),
-                data_a.clone(),
-                data_b.clone(),
-                "note-a".into(),
-                "note-b".into(),
-                "note-c".into(),
-                er.clone()
-            ]
+    fn ungrouped_tabs_preserve_original_order() {
+        let names = (0..12).map(|i| format!("note-{i}")).collect::<Vec<_>>();
+        assert_eq!(super::presentation_order(&names), names);
+        let mut groups = gpui_component::dock::TabGroups::default();
+        let id = groups.create(
+            "Compare".into(),
+            vec![names[1].clone(), names[5].clone()],
+            &names,
         );
-        assert_eq!(
-            super::targets(&ordered, &data_b, super::CloseMode::Left),
-            vec!["notebook".to_string(), "settings".to_string(), data_a]
-        );
-        assert_eq!(super::presentation_order(&names[..3]), names[..3]);
+        let order = groups.ordered(&names);
+        assert_eq!(&order[1..3], &[names[1].clone(), names[5].clone()]);
+        groups.assign(&[names[7].clone()], id);
+        assert_eq!(groups.group(&names[7]).unwrap().id, id);
+        groups.groups.clear();
+        assert_eq!(groups.ordered(&names), names);
     }
     #[::core::prelude::v1::test]
     fn category_close_preserves_fixed_and_unrelated_tabs() {

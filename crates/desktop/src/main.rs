@@ -97,6 +97,11 @@ fn main() {
         gpui_component::Theme::global_mut(cx).font_size =
             px(preferences.general.font_size.clamp(12., 24.));
         cx.set_global(locale::Locale::load(preferences.general.language.clone()));
+        cx.set_global(gpui_component::dock::TabGroups::default());
+        cx.set_global(gpui_component::dock::TabGroupMenus(
+            tabs::group_menu,
+            tabs::group_title,
+        ));
         let events = cx.new(|_| tabs::TabEvents);
         cx.set_global(tabs::TabRouter(events, 1, vec![], vec![]));
         let _ =

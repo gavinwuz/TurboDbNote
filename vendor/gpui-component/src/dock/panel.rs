@@ -66,6 +66,9 @@ pub trait Panel: EventEmitter<PanelEvent> + Render + Focusable {
     }
 
     /// Optional presentation-only tab category. Collapsing never removes a panel.
+    fn tab_key(&self, _cx: &App) -> Option<SharedString> {
+        None
+    }
     fn tab_category(&self, _cx: &App) -> Option<SharedString> {
         None
     }
@@ -175,6 +178,9 @@ pub trait PanelView: 'static + Send + Sync {
     fn panel_name(&self, cx: &App) -> &'static str;
     fn panel_id(&self, cx: &App) -> EntityId;
     fn tab_name(&self, cx: &App) -> Option<SharedString>;
+    fn tab_key(&self, _cx: &App) -> Option<SharedString> {
+        None
+    }
     fn tab_category(&self, _cx: &App) -> Option<SharedString> {
         None
     }
@@ -210,6 +216,9 @@ impl<T: Panel> PanelView for Entity<T> {
         self.read(cx).tab_name(cx)
     }
 
+    fn tab_key(&self, cx: &App) -> Option<SharedString> {
+        self.read(cx).tab_key(cx)
+    }
     fn tab_category(&self, cx: &App) -> Option<SharedString> {
         self.read(cx).tab_category(cx)
     }
