@@ -4,6 +4,8 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+## [0.1.18] - 2026-12-05
+
 - Verified locally with 534 passing workspace tests (one ignored), Clippy and isolated Windows tool interactions, including native bitmap clipboard QR decoding and two-way date/time conversion. HTTP checks use localhost protocol fixtures; business APIs, physical multi-monitor behavior and real-server database synchronization remain outside this validation.
 - Add a compact tool sidebar with searchable, left-aligned entries; inline-highlighted text comparison, JWT decoding, local date/time conversion, hash/HMAC calculation, JSON formatting, Cron parsing, Base64 images and QR generation/decoding. Share Markdown screenshot clipboard support and normalize native bitmaps to PNG in the background before decoding. Keep tool errors concise without extra details actions.
 - Add an HTTP request workbench with URL/Params synchronization, common-header suggestions, explicit cookies, typed multipart fields, automatic Content-Type, resizable request/response/history panes, encrypted explicitly saved requests and redacted actual-request summaries. Keep writes confirmed, responses bounded, redirects/retries disabled and request contents out of operation logs.
