@@ -144,6 +144,31 @@ impl Workspace {
         self.reconcile_center();
         let old_count = self.center_groups.len();
         match event {
+            LayoutAction::Tool(index) => {
+                if !self.tools_navigation {
+                    self.navigate_tools(window, cx);
+                }
+                let panel = self
+                    .panels
+                    .iter()
+                    .find(|p| p.panel_name(cx) == "utilities")
+                    .cloned();
+                if let Some(panel) = panel {
+                    self.put_center_panel("utilities", panel, window, cx);
+                    if !self.center_order.iter().any(|n| n == "utilities") {
+                        self.center_order.push("utilities".into());
+                    }
+                    self.record_center_open("utilities", cx);
+                }
+                if let Some(tools) = cx
+                    .try_global::<crate::utilities::ToolHandle>()
+                    .map(|g| g.0.clone())
+                {
+                    tools.update(cx, |tools, cx| tools.select(index, cx));
+                }
+                return;
+            }
+
             LayoutAction::Detach(name) => {
                 self.detach_tab(name, window, cx);
                 return;
@@ -805,7 +830,9 @@ impl Workspace {
                         (
                             t(
                                 cx,
-                                if name == "settings" {
+                                if name == "utilities" {
+                                    "tools.title"
+                                } else if name == "settings" {
                                     "settings.title"
                                 } else {
                                     "notes.title"

@@ -93,6 +93,8 @@ pub struct Workspace {
     _database_subscription: Subscription,
     _database_observe: Subscription,
     connections: bool,
+    tools_navigation: bool,
+    tools_directory: Entity<crate::utilities::ToolDirectory>,
     focus_snapshot: Option<([bool; 3], Option<FocusHandle>)>,
     _dock_subscription: Subscription,
 }
@@ -223,7 +225,12 @@ impl Workspace {
             )
         });
         let schema = cx.new(|cx| WorkbenchPanel::database_objects(database.clone(), cx));
+        let tools = cx.new(|cx| crate::utilities::Tools::new(output.clone(), window, cx));
+        let tools_directory = cx.new(|cx| crate::utilities::ToolDirectory::new(tools.clone(), cx));
+        cx.set_global(crate::utilities::ToolHandle(tools.clone()));
+        cx.observe(&tools, |_, _, cx| cx.notify()).detach();
         let panels: Vec<Arc<dyn PanelView>> = vec![
+            Arc::new(tools),
             Arc::new(notebook.clone()),
             Arc::new(settings.clone()),
             Arc::new(database.clone()),
@@ -810,6 +817,8 @@ impl Workspace {
             _status_observe: status_observe,
             navigation,
             connections: false,
+            tools_navigation: false,
+            tools_directory,
             focus_snapshot: None,
             _dock_subscription: subscription,
         }
@@ -1697,6 +1706,21 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn navigate_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_focus(window, cx);
+        let open = self.visibility(cx)[0];
+        let same = self.tools_navigation;
+        self.tools_navigation = true;
+        self.navigation.update(cx, |panel, cx| {
+            panel.show_tools(self.tools_directory.clone(), cx)
+        });
+        if !open || same {
+            self.dock.update(cx, |dock, cx| {
+                dock.toggle_dock(DockPlacement::Left, window, cx)
+            });
+        }
+        cx.notify();
+    }
     fn navigate(&mut self, connections: bool, window: &mut Window, cx: &mut Context<Self>) {
         turbodbn_diagnostics::track(if connections {
             turbodbn_diagnostics::Event::ConnectionsOpened
@@ -1705,7 +1729,8 @@ impl Workspace {
         });
         self.leave_focus(window, cx);
         let open = self.visibility(cx)[0];
-        let same = self.connections == connections;
+        let same = !self.tools_navigation && self.connections == connections;
+        self.tools_navigation = false;
         self.connections = connections;
         self.navigation.update(cx, |panel, cx| {
             if connections {
@@ -1766,13 +1791,23 @@ impl Render for Workspace {
                     "database.navigation.title",
                     cx,
                 )
-                .selected(left && self.connections)
+                .selected(left && !self.tools_navigation && self.connections)
                 .on_click(cx.listener(|this, _, window, cx| this.navigate(true, window, cx))),
             )
             .child(
                 icon_button("project", IconName::BookOpen, "notes.title", cx)
-                    .selected(left && !self.connections)
+                    .selected(left && !self.tools_navigation && !self.connections)
                     .on_click(cx.listener(|this, _, window, cx| this.navigate(false, window, cx))),
+            )
+            .child(
+                icon_button(
+                    "tools",
+                    Icon::default().path("icons/tools-crossed.svg"),
+                    "tools.title",
+                    cx,
+                )
+                .selected(left && self.tools_navigation)
+                .on_click(cx.listener(|this, _, window, cx| this.navigate_tools(window, cx))),
             )
             .child(div().flex_1())
             .child(
@@ -1954,6 +1989,9 @@ impl Render for Workspace {
                                             .min_w_0()
                                             .truncate()
                                             .child(self.update_status.clone()),
+                                    )
+                                    .child(
+                                        div().flex_shrink_0().child(crate::utilities::status(cx)),
                                     )
                                     .child(div().flex_shrink_0().child(crate::locale::tr(
                                         cx,

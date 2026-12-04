@@ -303,6 +303,40 @@ pub fn preflight(
     Ok(charset)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpsertIssue {
+    SourcePrimary,
+    TargetMissing,
+    Mismatch,
+    SecondaryUnique,
+}
+
+/// Read only the metadata needed for the selected update strategy.
+pub fn check_upsert_tables(
+    source: &Endpoint,
+    target: &Endpoint,
+    tables: &[String],
+    schema_mode: Option<SchemaMode>,
+    control: &Control,
+) -> Result<Vec<(String, UpsertIssue)>, String> {
+    if tables.len() > 2000 {
+        return Err("transfer.native.limit".into());
+    }
+    if builtin_mysql(source) && builtin_mysql(target) {
+        let mut issues = Vec::new();
+        for table in tables {
+            control.check()?;
+            if let Some(issue) =
+                mysql_native::upsert_issue(source, target, table, schema_mode, control)?
+            {
+                issues.push((table.clone(), issue));
+            }
+        }
+        return Ok(issues);
+    }
+    options::check_upsert_tables(source, target, tables, control)
+}
+
 pub fn validate_options(
     source: &Endpoint,
     target: Option<&Endpoint>,

@@ -461,6 +461,46 @@ pub(super) fn preflight_data(
     Ok(())
 }
 
+pub(super) fn check_upsert_tables(
+    source: &Endpoint,
+    target: &Endpoint,
+    tables: &[String],
+    c: &Control,
+) -> Result<Vec<(String, UpsertIssue)>, String> {
+    let sqlite = source.profile.kind == DatabaseKind::Sqlite;
+    let open =
+        |endpoint: &Endpoint| sqlite_open(Path::new(&endpoint.profile.sqlite_path), false, c);
+    let dbs = if sqlite {
+        Some((open(source)?, open(target)?))
+    } else {
+        None
+    };
+    let mut issues = Vec::new();
+    for table in tables {
+        c.check()?;
+        let (from, to) = if let Some((from, to)) = &dbs {
+            (sqlite_columns(from, table)?, sqlite_columns(to, table)?)
+        } else {
+            (mysql_columns(source, table)?, mysql_columns(target, table)?)
+        };
+        let issue = if !from.iter().any(|column| column.pk) {
+            Some(UpsertIssue::SourcePrimary)
+        } else if to.is_empty() {
+            Some(UpsertIssue::TargetMissing)
+        } else if from != to {
+            Some(UpsertIssue::Mismatch)
+        } else if !sqlite && super::mysql_native::has_secondary_unique_key(target, table)? {
+            Some(UpsertIssue::SecondaryUnique)
+        } else {
+            None
+        };
+        if let Some(issue) = issue {
+            issues.push((table.clone(), issue));
+        }
+    }
+    Ok(issues)
+}
+
 #[derive(PartialEq)]
 struct Column {
     name: String,
@@ -836,9 +876,10 @@ fn mysql_data(
         .map_err(|e| format!("无法读取目标建表定义：{e}"))?;
         let suffix = if options.write_mode == WriteMode::Upsert {
             // MySQL resolves every unique index, not just the primary key. Refuse ambiguous targets.
-            let literal = crate::database::workbench::literal_for(DatabaseKind::MySql, table);
-            if query(target,&format!("SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND BINARY TABLE_NAME=BINARY {literal} AND NON_UNIQUE=0 AND INDEX_NAME<>'PRIMARY';")).map_err(|e| format!("无法核对目标唯一索引：{e}"))?.trim()!="0" {
-                return Err("目标含主键以外的唯一索引，无法保证仅按主键更新，请使用追加或调整目标".into());
+            if super::mysql_native::has_secondary_unique_key(target, table)? {
+                return Err(
+                    "目标含主键以外的唯一索引，无法保证仅按主键更新，请使用追加或调整目标".into(),
+                );
             }
             suffix(&columns, true)?
         } else {
@@ -1211,6 +1252,45 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn upsert_preflight_reports_each_selected_sqlite_table() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.db");
+        let target = directory.path().join("target.db");
+        rusqlite::Connection::open(&source)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE no_key (id INTEGER UNIQUE);
+                 CREATE TABLE missing (id INTEGER PRIMARY KEY);
+                 CREATE TABLE mismatch (id INTEGER PRIMARY KEY, value TEXT);
+                 CREATE TABLE ready (id INTEGER PRIMARY KEY, value TEXT UNIQUE);",
+            )
+            .unwrap();
+        rusqlite::Connection::open(&target)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE no_key (id INTEGER UNIQUE);
+                 CREATE TABLE mismatch (id INTEGER, value TEXT PRIMARY KEY);
+                 CREATE TABLE ready (id INTEGER PRIMARY KEY, value TEXT UNIQUE);",
+            )
+            .unwrap();
+        let tables = ["no_key", "missing", "mismatch", "ready"].map(str::to_owned);
+        assert_eq!(
+            check_upsert_tables(
+                &endpoint(&source),
+                &endpoint(&target),
+                &tables,
+                &Control::default()
+            )
+            .unwrap(),
+            vec![
+                ("no_key".into(), UpsertIssue::SourcePrimary),
+                ("missing".into(), UpsertIssue::TargetMissing),
+                ("mismatch".into(), UpsertIssue::Mismatch),
+            ],
+        );
+    }
+
     #[test]
     fn invalid_modes_and_missing_primary_keys_are_rejected() {
         let profile = Profile {

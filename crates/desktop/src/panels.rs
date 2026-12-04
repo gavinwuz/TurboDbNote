@@ -17,6 +17,7 @@ pub struct WorkbenchPanel {
 }
 
 enum PanelContent {
+    Tools(Entity<crate::utilities::ToolDirectory>),
     NoteHome(Entity<crate::note_library::NoteHome>),
     Notes(Entity<crate::note_library::NoteLibrary>),
     Databases(Entity<crate::database::DatabaseView>),
@@ -98,6 +99,15 @@ impl WorkbenchPanel {
     ) {
         self.title = "database.navigation.title";
         self.content = PanelContent::Databases(view);
+        cx.notify();
+    }
+    pub fn show_tools(
+        &mut self,
+        view: Entity<crate::utilities::ToolDirectory>,
+        cx: &mut Context<Self>,
+    ) {
+        self.title = "tools.title";
+        self.content = PanelContent::Tools(view);
         cx.notify();
     }
     pub fn show_notes(
@@ -321,6 +331,10 @@ impl Render for WorkbenchPanel {
         }
 
         match &self.content {
+            PanelContent::Tools(view) => div()
+                .id("tools-directory-panel")
+                .size_full()
+                .child(view.clone()),
             PanelContent::NoteHome(view) => div()
                 .id("note-home-panel")
                 .size_full()

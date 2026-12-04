@@ -45,6 +45,7 @@ impl TabGroups {
             id,
             name,
             color: (id as usize - 1) % 6,
+            collapsed: true,
             ..Default::default()
         });
         self.assign(&keys, id);

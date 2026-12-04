@@ -353,7 +353,7 @@ fn clipboard_image_files() -> Vec<std::path::PathBuf> {
     vec![]
 }
 #[cfg(windows)]
-fn clipboard_screenshot() -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn clipboard_screenshot() -> Result<Option<Vec<u8>>, String> {
     use windows_sys::Win32::{
         Graphics::Gdi::{
             BITMAP, BITMAPINFO, DIB_RGB_COLORS, GetDC, GetDIBits, GetObjectW, ReleaseDC,
@@ -469,7 +469,7 @@ fn clipboard_screenshot() -> Result<Option<Vec<u8>>, String> {
     }
 }
 #[cfg(not(windows))]
-fn clipboard_screenshot() -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn clipboard_screenshot() -> Result<Option<Vec<u8>>, String> {
     Ok(None)
 }
 impl CellView {
@@ -482,6 +482,21 @@ impl CellView {
             )
         {
             return false;
+        }
+        if let Some(html) = clipboard_html()
+            && let Some((markdown, merged)) = turbodbn_services::utilities::html_table(&html)
+        {
+            self.editor.update(cx, |input, cx| {
+                input.replace_text_in_range(None, &markdown, window, cx)
+            });
+            if merged {
+                crate::feedback::notify(
+                    gpui_component::notification::NotificationType::Warning,
+                    t(cx, "tools.table_merged"),
+                    cx,
+                );
+            }
+            return true;
         }
         let files = clipboard_image_files();
         let screenshot = match clipboard_screenshot() {
@@ -772,6 +787,48 @@ impl CellView {
         )
     }
 }
+#[cfg(windows)]
+fn clipboard_html() -> Option<String> {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    unsafe {
+        let format =
+            RegisterClipboardFormatW("HTML Format\0".encode_utf16().collect::<Vec<_>>().as_ptr());
+        if IsClipboardFormatAvailable(format) == 0 || OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        struct Close;
+        impl Drop for Close {
+            fn drop(&mut self) {
+                unsafe {
+                    CloseClipboard();
+                }
+            }
+        }
+        let _close = Close;
+        let handle = GetClipboardData(format);
+        if handle.is_null() {
+            return None;
+        }
+        let size = GlobalSize(handle);
+        if size > turbodbn_services::utilities::LIMIT || size == 0 {
+            return None;
+        }
+        let ptr = GlobalLock(handle);
+        if ptr.is_null() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(std::slice::from_raw_parts(ptr as *const u8, size))
+            .trim_end_matches('\0')
+            .to_string();
+        GlobalUnlock(handle);
+        Some(text)
+    }
+}
+#[cfg(not(windows))]
+fn clipboard_html() -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Edit, Format, byte_offset, transform};

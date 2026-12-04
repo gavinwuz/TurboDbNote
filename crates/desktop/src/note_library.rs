@@ -1394,6 +1394,7 @@ impl NoteLibrary {
             .p_6()
             .gap_4()
             .child(div().text_lg().child(t(cx, "notes.welcome")))
+            .child(crate::utilities::card(cx))
             .child(
                 div()
                     .h_flex()

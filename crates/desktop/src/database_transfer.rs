@@ -3,7 +3,7 @@ use crate::transfer::{
     self, Contents, Control, Endpoint, Event as TransferEvent, Job, Mode, Options, Preview,
     Progress, WriteMode,
 };
-use gpui_component::{Sizable, scroll::ScrollableElement};
+use gpui_component::Sizable;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -45,6 +45,16 @@ pub(crate) type RestoreReview = (
     Option<turbodbn_core::notebook::RestoreOptions>,
     std::rc::Rc<dyn Fn(turbodbn_core::notebook::RestoreOptions, &mut App)>,
 );
+#[derive(PartialEq, Eq)]
+struct UpsertCheck {
+    source: usize,
+    target: usize,
+    source_db: String,
+    target_db: String,
+    tables: Vec<String>,
+    schema: Option<transfer::SchemaMode>,
+}
+
 struct TransferView {
     owner: WeakEntity<DatabaseView>,
     mode: Mode,
@@ -83,13 +93,21 @@ struct TransferView {
     restore_triggers: bool,
     restore_definer: bool,
     restore_review: Option<RestoreReview>,
-    table_scroll: ScrollHandle,
     dialog_scroll: ScrollHandle,
+    sample_scroll: ScrollHandle,
     sample_table: Option<String>,
+    sample_failed: bool,
+    custom_sync: bool,
+    upsert_check: Option<UpsertCheck>,
+    upsert_result: Option<Result<Vec<(String, transfer::UpsertIssue)>, ()>>,
+    upsert_control: Arc<Control>,
+    upsert_details: bool,
     preview_file: Option<Arc<tempfile::NamedTempFile>>,
     schema: bool,
     data: bool,
     reviewed: Option<String>,
+    confirm_after_preview: bool,
+    confirm_window: Option<AnyWindowHandle>,
     running: bool,
     previewing: bool,
     progress: Progress,
@@ -102,6 +120,7 @@ impl Drop for TransferView {
     fn drop(&mut self) {
         self.control.cancel();
         self.catalog_control.cancel();
+        self.upsert_control.cancel();
     }
 }
 impl DatabaseView {
@@ -250,50 +269,23 @@ impl DatabaseView {
             });
         }
         let observer = std::rc::Rc::new(cx.observe(&view, |_, _, cx| cx.refresh_windows()));
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let _keep = &observer;
             let running = view.read(cx).running;
             let buttons = view.clone();
             dialog
                 .title(crate::locale::t(cx, "transfer.title"))
-                .w(px(920.))
+                .w((window.viewport_size().width - px(32.)).clamp(px(320.), px(920.)))
                 .overlay_closable(false)
                 .close_button(!running)
                 .keyboard(!running)
-                .child({
-                    let scroll = view.read(cx).dialog_scroll.clone();
-                    div()
-                        .relative()
-                        .max_h(px(560.))
-                        .child(
-                            div()
-                                .id("transfer-window-scroll")
-                                .max_h(px(560.))
-                                .pr_4()
-                                .track_scroll(&scroll)
-                                .overflow_y_scroll()
-                                .child(view.clone()),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .bottom_0()
-                                .w(px(14.))
-                                .child(
-                                    gpui_component::scroll::Scrollbar::vertical(&scroll)
-                                        .scrollbar_show(
-                                            gpui_component::scroll::ScrollbarShow::Always,
-                                        ),
-                                ),
-                        )
-                })
+                .child(view.clone())
                 .footer(move |_, _, _, cx| {
                     let running = buttons.read(cx).running;
                     let disabled = running
                         || buttons.read(cx).previewing
                         || buttons.read(cx).catalog_task.is_some()
+                        || buttons.read(cx).upsert_blocked(cx)
                         || (buttons.read(cx).schema
                             && buttons
                                 .read(cx)
@@ -492,6 +484,8 @@ impl TransferView {
         subscriptions.push(cx.subscribe(&source_db, |this, _, event, cx| {
             if matches!(event, gpui_component::input::InputEvent::Change) {
                 this.options.tables = None;
+                this.sample_table = None;
+                this.preview = Preview::default();
                 this.load_catalog(cx);
             }
         }));
@@ -506,7 +500,7 @@ impl TransferView {
                 this.load_target_databases(cx);
             }
         });
-        Self {
+        let mut view = Self {
             owner,
             mode,
             export_flow: mode == Mode::Export,
@@ -534,7 +528,10 @@ impl TransferView {
             catalog_control: Arc::default(),
             catalog_error: false,
             catalog_notice: String::new(),
-            folded_objects: Default::default(),
+            folded_objects: ["table", "view", "trigger", "routine", "event"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             options: Options {
                 views: (mode == Mode::Export && !legacy_source)
                     || source_kind != DatabaseKind::MySql,
@@ -557,13 +554,21 @@ impl TransferView {
             restore_triggers: false,
             restore_definer: true,
             restore_review: None,
-            table_scroll: ScrollHandle::new(),
             dialog_scroll: ScrollHandle::new(),
+            sample_scroll: ScrollHandle::new(),
             sample_table: None,
+            sample_failed: false,
+            custom_sync: false,
+            upsert_check: None,
+            upsert_result: None,
+            upsert_control: Arc::default(),
+            upsert_details: false,
             preview_file: None,
             schema: true,
             data: mode != Mode::Copy,
             reviewed: None,
+            confirm_after_preview: false,
+            confirm_window: None,
             running: false,
             previewing: false,
             progress: Progress::default(),
@@ -571,8 +576,17 @@ impl TransferView {
             control: Arc::default(),
             task: None,
             subscriptions,
+        };
+        if mode == Mode::ImportConnection {
+            view.apply_sync(
+                false,
+                view.supports_upsert(),
+                transfer::SchemaMode::CreateMissing,
+            );
         }
+        view
     }
+
     fn load_catalog(&mut self, cx: &mut Context<Self>) {
         self.catalog_control.cancel();
         self.catalog_sequence += 1;
@@ -696,6 +710,12 @@ impl TransferView {
     }
     fn destination(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         self.mode = mode;
+        self.preview = Preview::default();
+        self.sample_table = None;
+        self.custom_sync = false;
+        self.options.native_plan = None;
+        self.options.allow_risky_schema = false;
+        self.options.schema_mode = transfer::SchemaMode::CreateMissing;
         if mode == Mode::ImportConnection
             && self.choices[self.target].profile.kind != DatabaseKind::Sqlite
         {
@@ -716,13 +736,7 @@ impl TransferView {
                 mode == Mode::Export && !mysql::uses_legacy(&self.choices[self.source].profile);
         }
         self.data = true;
-        self.options.write_mode = if mode == Mode::ImportConnection
-            && matches!(
-                self.choices[self.target].profile.kind,
-                DatabaseKind::MySql | DatabaseKind::Sqlite
-            )
-            && !mysql::uses_legacy(&self.choices[self.target].profile)
-        {
+        self.options.write_mode = if self.supports_upsert() {
             WriteMode::Upsert
         } else {
             WriteMode::Append
@@ -903,6 +917,14 @@ impl TransferView {
                                         .update(cx, |input, cx| input.set_value(value, window, cx));
                                 }
                             }
+                            if this.mode == Mode::ImportConnection {
+                                this.custom_sync = false;
+                                this.apply_sync(
+                                    false,
+                                    this.supports_upsert(),
+                                    transfer::SchemaMode::CreateMissing,
+                                );
+                            }
                             this.reviewed = None;
                             this.result = None;
                             cx.notify();
@@ -995,6 +1017,348 @@ impl TransferView {
             }
         })
         .detach();
+    }
+    fn supports_upsert(&self) -> bool {
+        let source = &self.choices[self.source].profile;
+        let target = &self.choices[self.target].profile;
+        self.mode == Mode::ImportConnection
+            && source.kind == target.kind
+            && matches!(source.kind, DatabaseKind::MySql | DatabaseKind::Sqlite)
+            && !mysql::uses_legacy(source)
+            && !mysql::uses_legacy(target)
+    }
+
+    fn supports_sync_schema(&self) -> bool {
+        let source = &self.choices[self.source].profile;
+        let target = &self.choices[self.target].profile;
+        self.supports_upsert()
+            && source.kind == DatabaseKind::MySql
+            && source.export_client_directory.is_empty()
+            && target.export_client_directory.is_empty()
+    }
+
+    fn apply_sync(&mut self, schema: bool, upsert: bool, schema_mode: transfer::SchemaMode) {
+        self.schema = schema;
+        self.data = !schema || upsert;
+        self.options.schema_mode = schema_mode;
+        self.options.write_mode = if upsert {
+            WriteMode::Upsert
+        } else {
+            WriteMode::Append
+        };
+        self.options.allow_risky_schema = false;
+        self.options.native_plan = None;
+        self.reviewed = None;
+    }
+
+    fn check_scope(&self, cx: &App) -> Option<UpsertCheck> {
+        if !self.supports_upsert()
+            || !self.data
+            || self.options.write_mode != WriteMode::Upsert
+            || self.catalog_task.is_some()
+            || self.catalog_error
+        {
+            return None;
+        }
+        let source_db = self.source_db.read(cx).value().trim().to_owned();
+        let target_db = self.target_db.read(cx).value().trim().to_owned();
+        let tables: Vec<_> = self
+            .catalog
+            .iter()
+            .filter(|item| {
+                item.kind == "table"
+                    && self
+                        .options
+                        .tables
+                        .as_ref()
+                        .is_none_or(|tables| tables.contains(&item.name))
+            })
+            .map(|item| item.name.clone())
+            .collect();
+        if source_db.is_empty() || target_db.is_empty() || tables.is_empty() {
+            return None;
+        }
+        Some(UpsertCheck {
+            source: self.source,
+            target: self.target,
+            source_db,
+            target_db,
+            tables,
+            schema: self.schema.then_some(self.options.schema_mode),
+        })
+    }
+
+    fn upsert_blocked(&self, cx: &App) -> bool {
+        if !self.supports_upsert() || !self.data || self.options.write_mode != WriteMode::Upsert {
+            return false;
+        }
+        self.upsert_check.is_none()
+            || self.upsert_check != self.check_scope(cx)
+            || !matches!(&self.upsert_result, Some(Ok(issues)) if issues.is_empty())
+    }
+
+    fn check_upsert(&mut self, cx: &mut Context<Self>) {
+        let scope = self.check_scope(cx);
+        if self.upsert_check == scope {
+            return;
+        }
+        self.upsert_control.cancel();
+        self.upsert_control = Arc::default();
+        self.upsert_result = None;
+        self.upsert_details = false;
+        self.upsert_check = scope;
+        let Some(scope) = &self.upsert_check else {
+            return;
+        };
+        let source = self.choices[scope.source].clone();
+        let target = self.choices[scope.target].clone();
+        let source_db = scope.source_db.clone();
+        let target_db = scope.target_db.clone();
+        let tables = scope.tables.clone();
+        let schema_mode = scope.schema;
+        let control = self.upsert_control.clone();
+        self.write_log(crate::operation_log::Phase::Preview, None, cx);
+        cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(300))
+                .await;
+            let active = view
+                .update(cx, |this, _| Arc::ptr_eq(&this.upsert_control, &control))
+                .unwrap_or(false);
+            if !active {
+                return;
+            }
+            let work_control = control.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let source = source.endpoint(source_db)?;
+                    let target = target.endpoint(target_db)?;
+                    transfer::check_upsert_tables(
+                        &source,
+                        &target,
+                        &tables,
+                        schema_mode,
+                        &work_control,
+                    )
+                })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                if !Arc::ptr_eq(&this.upsert_control, &control)
+                    || this.upsert_check != this.check_scope(cx)
+                {
+                    return;
+                }
+                match result {
+                    Ok(issues) => {
+                        this.write_log(crate::operation_log::Phase::Succeeded, None, cx);
+                        this.upsert_result = Some(Ok(issues));
+                    }
+                    Err(error) => {
+                        this.write_log(crate::operation_log::Phase::Failed, Some(&error), cx);
+                        this.upsert_result = Some(Err(()));
+                        this.export_error(&error, "structure-preflight", cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_sync(&self, locked: bool, cx: &Context<Self>) -> Div {
+        let active = if self.custom_sync {
+            "transfer.sync.custom"
+        } else if self.schema && self.data {
+            "transfer.sync.structure_data"
+        } else if self.schema {
+            "transfer.sync.create"
+        } else if self.options.write_mode == WriteMode::Upsert {
+            "transfer.sync.update"
+        } else {
+            "transfer.sync.append"
+        };
+        let upsert = self.supports_upsert();
+        let structure = self.supports_sync_schema();
+        let owner = cx.entity().downgrade();
+        let mut row = div().h_flex().flex_wrap().gap_2().child(
+            Button::new("transfer-sync-method")
+                .label(crate::locale::t(cx, active))
+                .when(active == "transfer.sync.append", |button| {
+                    button.tooltip(crate::locale::t(cx, "transfer.sync.append_tip"))
+                })
+                .dropdown_caret(true)
+                .disabled(locked)
+                .dropdown_menu(move |mut menu, _, cx| {
+                    for (key, enabled) in [
+                        ("transfer.sync.update", upsert),
+                        ("transfer.sync.structure_data", structure),
+                        ("transfer.sync.create", structure),
+                        ("transfer.sync.append", true),
+                        ("transfer.sync.custom", upsert),
+                    ] {
+                        if !enabled {
+                            continue;
+                        }
+                        let owner = owner.clone();
+                        menu = menu.item(PopupMenuItem::new(crate::locale::t(cx, key)).on_click(
+                            move |_, _, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.custom_sync = key == "transfer.sync.custom";
+                                    match key {
+                                        "transfer.sync.update" => this.apply_sync(
+                                            false,
+                                            true,
+                                            transfer::SchemaMode::CreateMissing,
+                                        ),
+                                        "transfer.sync.structure_data" => this.apply_sync(
+                                            true,
+                                            true,
+                                            transfer::SchemaMode::Synchronize,
+                                        ),
+                                        "transfer.sync.create" => this.apply_sync(
+                                            true,
+                                            false,
+                                            transfer::SchemaMode::CreateMissing,
+                                        ),
+                                        "transfer.sync.append" => this.apply_sync(
+                                            false,
+                                            false,
+                                            transfer::SchemaMode::CreateMissing,
+                                        ),
+                                        _ => {}
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        ));
+                    }
+                    menu
+                }),
+        );
+        let mut details = div().v_flex().gap_1().text_sm();
+        if self.upsert_check.is_some() {
+            match &self.upsert_result {
+                None => {
+                    row = row
+                        .child(gpui_component::spinner::Spinner::new().small())
+                        .child(crate::locale::t(cx, "transfer.sync.checking"))
+                }
+                Some(Err(())) => {
+                    row = row
+                        .child(gpui_component::Icon::new(IconName::TriangleAlert))
+                        .child(crate::locale::t(cx, "transfer.sync.check_failed"))
+                        .child(
+                            Button::new("retry-upsert-check")
+                                .ghost()
+                                .icon(crate::assets::refresh_icon())
+                                .label(crate::locale::t(cx, "transfer.catalog_retry"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.upsert_check = None;
+                                    cx.notify();
+                                })),
+                        );
+                }
+                Some(Ok(issues)) if !issues.is_empty() => {
+                    let count = issues.len().to_string();
+                    row = row.child(
+                        Button::new("transfer-upsert-issues")
+                            .ghost()
+                            .icon(IconName::TriangleAlert)
+                            .label(crate::locale::tr(
+                                cx,
+                                "transfer.sync.issue_count",
+                                &[("count", &count)],
+                            ))
+                            .tooltip(crate::locale::t(cx, "transfer.sync.issue_tip"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.upsert_details = !this.upsert_details;
+                                if this.upsert_details {
+                                    this.folded_objects.remove("table");
+                                }
+                                cx.notify();
+                            })),
+                    );
+                    if self.upsert_details {
+                        for (table, issue) in issues {
+                            let key = match issue {
+                                transfer::UpsertIssue::SourcePrimary => {
+                                    "transfer.sync.source_primary"
+                                }
+                                transfer::UpsertIssue::TargetMissing => {
+                                    "transfer.sync.target_missing"
+                                }
+                                transfer::UpsertIssue::Mismatch => "transfer.sync.mismatch",
+                                transfer::UpsertIssue::SecondaryUnique
+                                    if self.options.schema_mode
+                                        == transfer::SchemaMode::Synchronize
+                                        && self.schema =>
+                                {
+                                    "transfer.sync.source_unique"
+                                }
+                                transfer::UpsertIssue::SecondaryUnique => {
+                                    "transfer.sync.target_unique"
+                                }
+                            };
+                            details =
+                                details.child(crate::locale::tr(cx, key, &[("table", table)]));
+                        }
+                        details = details.child(crate::locale::t(cx, "transfer.sync.issue_tip"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        div()
+            .v_flex()
+            .gap_2()
+            .child(crate::locale::t(cx, "transfer.sync.method"))
+            .child(row)
+            .child(details)
+    }
+
+    fn preview_sample(&mut self, cx: &mut Context<Self>) {
+        if self.running || self.previewing {
+            return;
+        }
+        let source = self.choices[self.source].clone();
+        let database = self.source_db.read(cx).value().trim().to_string();
+        let sample = self.sample_table.clone();
+        self.preview = Preview::default();
+        self.sample_failed = false;
+        self.sample_scroll.set_offset(point(px(0.), px(0.)));
+        self.write_log(crate::operation_log::Phase::Preview, None, cx);
+        let signature = self.signature(cx);
+        self.previewing = true;
+        let work = cx.background_executor().spawn(async move {
+            let endpoint = source.endpoint(database)?;
+            transfer::preview_grid(&endpoint, sample.as_deref())
+        });
+        self.task = Some(cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |this, cx| {
+                this.previewing = false;
+                if this.signature(cx) != signature {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(preview) => {
+                        this.write_log(crate::operation_log::Phase::Succeeded, None, cx);
+                        if this.sample_table.is_some() {
+                            this.preview = preview;
+                        }
+                    }
+                    Err(error) => {
+                        this.sample_failed = true;
+                        this.write_log(crate::operation_log::Phase::Failed, Some(&error), cx);
+                        this.export_error(&error, "source-preview", cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
     fn preview(&mut self, cx: &mut Context<Self>) {
         if self.running || self.previewing || self.catalog_task.is_some() {
@@ -1194,7 +1558,7 @@ impl TransferView {
                     ))
                 }
             } else {
-                transfer::preview_grid(&source_endpoint, sample.as_deref()).map(|grid| (grid, None))
+                Ok((Preview::default(), None))
             };
             let native_plan = if contents.schema
                 && matches!(mode, Mode::Copy | Mode::ImportConnection)
@@ -1265,12 +1629,28 @@ impl TransferView {
                         this.source_charset = charset;
                         this.write_log(crate::operation_log::Phase::Succeeded, None, cx);
                         this.options.native_plan = preview.native_plan.take();
-                        this.preview = preview;
+                        if this.mode == Mode::ImportFile {
+                            this.preview = preview;
+                        }
                         this.preview_file = file;
                         this.reviewed = Some(this.signature(cx));
+                        if this.confirm_after_preview {
+                            this.confirm_after_preview = false;
+                            let owner = cx.entity().downgrade();
+                            let handle = this.confirm_window.take();
+                            cx.defer(move |cx| {
+                                if let Some(handle) = handle {
+                                    let _ = handle.update(cx, |_, window, cx| {
+                                        let _ =
+                                            owner.update(cx, |this, cx| this.confirm(window, cx));
+                                    });
+                                }
+                            });
+                        }
                     }
                     Ok(_) => {}
                     Err(error) => {
+                        this.confirm_after_preview = false;
                         this.write_log(crate::operation_log::Phase::Failed, Some(&error), cx);
                         this.export_error(&error, "preflight", cx);
                     }
@@ -1333,7 +1713,7 @@ impl TransferView {
         .detach();
     }
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running || self.previewing {
+        if self.running || self.previewing || self.upsert_blocked(cx) {
             return;
         }
         let native_structure = self.schema
@@ -1348,7 +1728,13 @@ impl TransferView {
             && (self.reviewed.as_ref() != Some(&self.signature(cx))
                 || self.options.native_plan.as_ref().is_none_or(|p| p.blocked))
         {
-            feedback::error(crate::locale::t(cx, "transfer.native.preview"), cx);
+            if self.reviewed.as_ref() != Some(&self.signature(cx)) {
+                self.confirm_after_preview = true;
+                self.confirm_window = Some(window.window_handle());
+                self.preview(cx);
+            } else {
+                feedback::error(crate::locale::t(cx, "transfer.sync.review_risks"), cx);
+            }
             return;
         }
         if self.restore_new && self.reviewed.as_ref() != Some(&self.signature(cx)) {
@@ -1493,7 +1879,7 @@ impl TransferView {
                 },
             ));
         }
-        feedback::confirm(
+        feedback::confirm_preview(
             crate::locale::t(cx, "transfer.execute"),
             body,
             window,
@@ -1970,6 +2356,34 @@ impl TransferView {
                 },
             )
     }
+    fn scroll_form(&self, body: Div, height: Pixels) -> Div {
+        div()
+            .relative()
+            .min_w_0()
+            .max_h(height)
+            .child(
+                div()
+                    .id("transfer-window-scroll")
+                    .max_h(height)
+                    .pr_4()
+                    .track_scroll(&self.dialog_scroll)
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .w(px(14.))
+                    .child(
+                        gpui_component::scroll::Scrollbar::vertical(&self.dialog_scroll)
+                            .scrollbar_show(gpui_component::scroll::ScrollbarShow::Always),
+                    ),
+            )
+    }
+
     fn render_preview(&self, cx: &Context<Self>) -> Div {
         let sql = self.mode == Mode::ImportFile
             && self.preview.objects.is_empty()
@@ -1978,8 +2392,12 @@ impl TransferView {
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("sql")));
         let width = if sql { px(680.) } else { px(150.) };
-        let mut grid = div().v_flex().gap_1().child(self.preview.table.clone());
-        let mut rows = div().v_flex().min_w_full();
+        let mut grid = div().v_flex().min_w_0().gap_1();
+        let mut rows = div()
+            .v_flex()
+            .min_w_full()
+            .w(width * self.preview.columns.len() as f32
+                - if sql { width - px(44.) } else { px(0.) });
         let mut header = div()
             .h_flex()
             .bg(cx.theme().secondary)
@@ -2017,23 +2435,44 @@ impl TransferView {
         }
         grid = grid.child(
             div()
-                .id("transfer-preview-grid")
-                .max_h(px(190.))
+                .relative()
+                .min_w_0()
                 .border_1()
                 .border_color(cx.theme().border)
                 .text_sm()
-                .child(rows)
-                .overflow_scrollbar(),
+                .child(
+                    div()
+                        .id("transfer-preview-grid")
+                        .max_h(px(if sql { 250. } else { 190. }))
+                        .track_scroll(&self.sample_scroll)
+                        .overflow_scroll()
+                        .child(rows),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(
+                            gpui_component::scroll::Scrollbar::new(&self.sample_scroll)
+                                .scrollbar_show(gpui_component::scroll::ScrollbarShow::Always),
+                        ),
+                ),
         );
         grid
     }
 }
 impl Render for TransferView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let height = (window.viewport_size().height - px(125.)).clamp(px(100.), px(560.));
         let _keep = &self.subscriptions;
         if self.running || self.result.is_some() {
-            return self.render_progress(cx);
+            return self.scroll_form(self.render_progress(cx), height);
         }
+        self.check_upsert(cx);
+        let sample_open = self.sample_table.is_some();
         let locked = self.running || self.previewing;
         let kind = self.choices[self.source].profile.kind;
         let sqlite = kind == DatabaseKind::Sqlite;
@@ -2314,48 +2753,60 @@ impl Render for TransferView {
             }
         }
         // Shared title and control rows keep both endpoints aligned even when their details differ.
-        let endpoints = div()
-            .v_flex()
-            .gap_2()
-            .child(
-                div()
-                    .h_flex()
-                    .gap_4()
-                    .child(div().flex_1().min_w_0().child(crate::locale::t(
-                        cx,
-                        if file_import {
-                            "transfer.input_file"
-                        } else {
-                            "transfer.source"
-                        },
-                    )))
-                    .child(div().w_4().flex_shrink_0())
-                    .child(div().flex_1().min_w_0().child(crate::locale::t(
-                        cx,
-                        if self.mode == Mode::Export {
-                            "transfer.output_file"
-                        } else {
-                            "transfer.target"
-                        },
-                    ))),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .items_start()
-                    .gap_4()
-                    .child(left)
-                    .child(
-                        div()
-                            .w_4()
-                            .h(px(28.))
-                            .flex_shrink_0()
-                            .h_flex()
-                            .items_center()
-                            .child(IconName::ArrowRight),
-                    )
-                    .child(right),
-            );
+        let source_label = crate::locale::t(
+            cx,
+            if file_import {
+                "transfer.input_file"
+            } else {
+                "transfer.source"
+            },
+        );
+        let target_label = crate::locale::t(
+            cx,
+            if self.mode == Mode::Export {
+                "transfer.output_file"
+            } else {
+                "transfer.target"
+            },
+        );
+        let endpoints = if sample_open || window.viewport_size().width < px(680.) {
+            div()
+                .v_flex()
+                .gap_2()
+                .child(source_label)
+                .child(left)
+                .child(target_label)
+                .child(right)
+        } else {
+            div()
+                .v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .h_flex()
+                        .gap_4()
+                        .child(div().flex_1().min_w_0().child(source_label))
+                        .child(div().w_4().flex_shrink_0())
+                        .child(div().flex_1().min_w_0().child(target_label)),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_start()
+                        .gap_4()
+                        .child(left)
+                        .child(
+                            div()
+                                .w_4()
+                                .h(px(28.))
+                                .flex_shrink_0()
+                                .h_flex()
+                                .items_center()
+                                .child(IconName::ArrowRight),
+                        )
+                        .child(right),
+                )
+        };
         let mut body = div().v_flex().gap_3();
         if self.export_flow {
             let mut destinations = div().h_flex().gap_2();
@@ -2475,6 +2926,11 @@ impl Render for TransferView {
             );
         }
         if !file_import {
+            let existing = self.mode == Mode::ImportConnection;
+            let show_custom = !existing || self.custom_sync;
+            if existing {
+                body = body.child(self.render_sync(locked, cx));
+            }
             let params = div()
                 .h_flex()
                 .flex_wrap()
@@ -2486,18 +2942,9 @@ impl Render for TransferView {
                         .disabled(locked || self.mode == Mode::Copy)
                         .on_click(cx.listener(|this, value, _, cx| {
                             this.schema = *value;
-                            this.options.write_mode = if this.mode == Mode::ImportConnection
-                                && this.choices[this.source].profile.kind == DatabaseKind::MySql
-                                && this.choices[this.source]
-                                    .profile
-                                    .export_client_directory
-                                    .is_empty()
-                                && this.options.schema_mode != transfer::SchemaMode::Rebuild
-                            {
-                                WriteMode::Upsert
-                            } else {
-                                WriteMode::Append
-                            };
+                            if *value && !this.supports_sync_schema() {
+                                this.options.write_mode = WriteMode::Append;
+                            }
                             this.reviewed = None;
                             cx.notify();
                         })),
@@ -2516,7 +2963,9 @@ impl Render for TransferView {
                             cx.notify();
                         })),
                 );
-            body = body.child(params);
+            if show_custom {
+                body = body.child(params);
+            }
             if self.schema
                 && matches!(self.mode, Mode::Copy | Mode::ImportConnection)
                 && kind == DatabaseKind::MySql
@@ -2526,62 +2975,74 @@ impl Render for TransferView {
                     .export_client_directory
                     .is_empty()
             {
-                body = body.child(crate::locale::t(cx, "transfer.schema.title"));
-                let label = match self.options.schema_mode {
-                    transfer::SchemaMode::CreateMissing => "transfer.schema.create",
-                    transfer::SchemaMode::Synchronize => "transfer.schema.sync",
-                    transfer::SchemaMode::Rebuild => "transfer.schema.rebuild",
-                };
-                let owner = cx.entity().downgrade();
-                body = body.child(
-                    Button::new("transfer-schema-mode")
-                        .label(crate::locale::t(cx, label))
-                        .disabled(locked || self.mode == Mode::Copy)
-                        .dropdown_menu(move |mut menu, _, cx| {
-                            for (mode, key) in [
-                                (
-                                    transfer::SchemaMode::CreateMissing,
-                                    "transfer.schema.create",
-                                ),
-                                (transfer::SchemaMode::Synchronize, "transfer.schema.sync"),
-                                (transfer::SchemaMode::Rebuild, "transfer.schema.rebuild"),
-                            ] {
-                                let owner = owner.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(crate::locale::t(cx, key)).on_click(
-                                        move |_, _, cx| {
-                                            let _ = owner.update(cx, |this, cx| {
-                                                this.options.schema_mode = mode;
-                                                this.options.write_mode =
-                                                    if mode != transfer::SchemaMode::Rebuild {
+                if show_custom {
+                    body = body.child(crate::locale::t(cx, "transfer.schema.title"));
+                    let label = match self.options.schema_mode {
+                        transfer::SchemaMode::CreateMissing => "transfer.schema.create",
+                        transfer::SchemaMode::Synchronize => "transfer.schema.sync",
+                        transfer::SchemaMode::Rebuild => "transfer.schema.rebuild",
+                    };
+                    let owner = cx.entity().downgrade();
+                    body = body.child(
+                        Button::new("transfer-schema-mode")
+                            .label(crate::locale::t(cx, label))
+                            .dropdown_caret(true)
+                            .disabled(locked || self.mode == Mode::Copy)
+                            .dropdown_menu(move |mut menu, _, cx| {
+                                for (mode, key) in [
+                                    (
+                                        transfer::SchemaMode::CreateMissing,
+                                        "transfer.schema.create",
+                                    ),
+                                    (transfer::SchemaMode::Synchronize, "transfer.schema.sync"),
+                                    (transfer::SchemaMode::Rebuild, "transfer.schema.rebuild"),
+                                ] {
+                                    let owner = owner.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(crate::locale::t(cx, key)).on_click(
+                                            move |_, _, cx| {
+                                                let _ = owner.update(cx, |this, cx| {
+                                                    this.options.schema_mode = mode;
+                                                    this.options.write_mode = if this.data
+                                                        && mode != transfer::SchemaMode::Rebuild
+                                                    {
                                                         WriteMode::Upsert
                                                     } else {
                                                         WriteMode::Append
                                                     };
-                                                this.options.allow_risky_schema = false;
-                                                this.options.native_plan = None;
-                                                this.reviewed = None;
-                                                cx.notify();
-                                            });
-                                        },
-                                    ),
-                                );
-                            }
-                            menu
-                        }),
-                );
-                let hint = match self.options.schema_mode {
-                    transfer::SchemaMode::CreateMissing => "transfer.schema.create_hint",
-                    transfer::SchemaMode::Synchronize => "transfer.schema.sync_hint",
-                    transfer::SchemaMode::Rebuild => "transfer.schema.rebuild_hint",
-                };
-                body = body.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(crate::locale::t(cx, hint)),
-                );
-                if self.options.schema_mode == transfer::SchemaMode::Synchronize {
+                                                    this.options.allow_risky_schema = false;
+                                                    this.options.native_plan = None;
+                                                    this.reviewed = None;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            }),
+                    );
+                    let hint = match self.options.schema_mode {
+                        transfer::SchemaMode::CreateMissing => "transfer.schema.create_hint",
+                        transfer::SchemaMode::Synchronize => "transfer.schema.sync_hint",
+                        transfer::SchemaMode::Rebuild => "transfer.schema.rebuild_hint",
+                    };
+                    body = body.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(crate::locale::t(cx, hint)),
+                    );
+                }
+                if self.options.schema_mode == transfer::SchemaMode::Synchronize
+                    && (!existing
+                        || self
+                            .options
+                            .native_plan
+                            .as_ref()
+                            .is_some_and(|plan| plan.blocked)
+                        || self.options.allow_risky_schema)
+                {
                     body = body.child(
                         gpui_component::checkbox::Checkbox::new("allow-risky-schema")
                             .label(crate::locale::t(cx, "transfer.schema.risky"))
@@ -2621,7 +3082,7 @@ impl Render for TransferView {
                             .child(sql),
                     );
                     if plan.blocked {
-                        body = body.child(crate::locale::t(cx, "transfer.native.preview"));
+                        body = body.child(crate::locale::t(cx, "transfer.sync.review_risks"));
                     }
                 }
             }
@@ -2632,11 +3093,13 @@ impl Render for TransferView {
                     WriteMode::Upsert => "transfer.mode.upsert",
                 };
                 let view = cx.entity();
+                let supports_upsert = self.supports_upsert();
                 body = body.child(
                     div()
                         .h_flex()
                         .gap_3()
-                        .when(self.mode == Mode::ImportConnection, |el| {
+                        .flex_wrap()
+                        .when(existing && show_custom, |el| {
                             el.child(
                                 Button::new("transfer-write-mode")
                                     .label(crate::locale::t(cx, mode_label))
@@ -2662,8 +3125,7 @@ impl Render for TransferView {
                                                 PopupMenuItem::new(crate::locale::t(cx, label))
                                                     .disabled(
                                                         mode != WriteMode::Append
-                                                            && (kind == DatabaseKind::PostgreSql
-                                                                || legacy),
+                                                            && !supports_upsert,
                                                     )
                                                     .on_click(move |_, _, cx| {
                                                         view.update(cx, |this, cx| {
@@ -2730,6 +3192,7 @@ impl Render for TransferView {
                         div()
                             .h_flex()
                             .gap_2()
+                            .child(div().flex_1().min_w_0().overflow_hidden()
                             .child(
                                 gpui_component::checkbox::Checkbox::new(("transfer-table", index))
                                     .label(name.clone())
@@ -2748,16 +3211,19 @@ impl Render for TransferView {
                                         this.reviewed = None;
                                         cx.notify();
                                     })),
-                            )
+                            ))
+                            .when(self.upsert_details && matches!(&self.upsert_result, Some(Ok(issues)) if issues.iter().any(|(table, _)| table == &sample)), |row| {
+                                row.child(gpui_component::Icon::new(IconName::TriangleAlert).text_color(cx.theme().warning))
+                            })
                             .child(
                                 Button::new(("sample-table", index))
                                     .ghost()
                                     .icon(IconName::Search)
-                                    .tooltip(crate::locale::t(cx, "transfer.preview"))
+                                    .tooltip(crate::locale::t(cx, "transfer.sample.query"))
                                     .disabled(locked)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.sample_table = Some(sample.clone());
-                                        this.preview(cx);
+                                        this.preview_sample(cx);
                                     })),
                             ),
                     );
@@ -2799,44 +3265,7 @@ impl Render for TransferView {
                                     })),
                             ),
                     )
-                    .when(!folded, |el| {
-                        el.child(
-                            div()
-                                .relative()
-                                .h(px((tables
-                                    .iter()
-                                    .filter(|name| name.to_lowercase().contains(&query))
-                                    .count()
-                                    .min(6)
-                                    * 28) as f32))
-                                .min_h_0()
-                                .child(
-                                    div()
-                                        .id("transfer-tables")
-                                        .size_full()
-                                        .pr_4()
-                                        .track_scroll(&self.table_scroll)
-                                        .overflow_y_scroll()
-                                        .child(list),
-                                )
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .right_0()
-                                        .bottom_0()
-                                        .w(px(14.))
-                                        .child(
-                                            gpui_component::scroll::Scrollbar::vertical(
-                                                &self.table_scroll,
-                                            )
-                                            .scrollbar_show(
-                                                gpui_component::scroll::ScrollbarShow::Always,
-                                            ),
-                                        ),
-                                ),
-                        )
-                    });
+                    .when(!folded, |el| el.child(list));
             }
         }
         if !file_import {
@@ -3089,41 +3518,28 @@ impl Render for TransferView {
             );
         }
         body = body
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(crate::locale::t(
-                        cx,
-                        if self.restore_new {
-                            "restore.hint"
-                        } else if file_import {
-                            "transfer.file_scope"
-                        } else {
-                            "transfer.scope"
-                        },
-                    )),
-            )
-            .when(
-                file_import
-                    || (self.schema
-                        && kind == DatabaseKind::MySql
-                        && !legacy
-                        && matches!(self.mode, Mode::Copy | Mode::ImportConnection)
-                        && self.choices[self.source]
-                            .profile
-                            .export_client_directory
-                            .is_empty()),
-                |el| {
-                    el.child(
-                        Button::new("preview-input-file")
-                            .icon(IconName::Search)
-                            .label(crate::locale::t(cx, "transfer.preview"))
-                            .disabled(locked)
-                            .on_click(cx.listener(|this, _, _, cx| this.preview(cx))),
-                    )
-                },
-            )
+            .when(file_import, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(crate::locale::t(
+                            cx,
+                            if self.restore_new {
+                                "restore.hint"
+                            } else {
+                                "transfer.file_scope"
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("preview-input-file")
+                        .icon(IconName::Search)
+                        .label(crate::locale::t(cx, "transfer.preview"))
+                        .disabled(locked)
+                        .on_click(cx.listener(|this, _, _, cx| this.preview(cx))),
+                )
+            })
             .when(
                 self.restore_new && self.reviewed.as_ref() == Some(&self.signature(cx)),
                 |el| {
@@ -3135,11 +3551,8 @@ impl Render for TransferView {
                             .on_click(cx.listener(|this, _, _, cx| this.save_restore(cx))),
                     )
                 },
-            )
-            .when(!self.preview.columns.is_empty(), |el| {
-                el.child(self.render_preview(cx))
-            });
-        if self.previewing {
+            );
+        if self.previewing && !sample_open {
             body = body.child(
                 div()
                     .h_flex()
@@ -3148,6 +3561,65 @@ impl Render for TransferView {
                     .child(crate::locale::t(cx, "transfer.previewing")),
             );
         }
-        body
+        if sample_open || (file_import && !self.preview.columns.is_empty()) {
+            let title = self.sample_table.as_ref().unwrap_or(&self.preview.table);
+            let mut pane = div().v_flex().flex_1().min_w_0().gap_2().child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(title.clone()),
+                    )
+                    .when(sample_open, |row| {
+                        row.child(
+                            Button::new("transfer-return")
+                                .ghost()
+                                .icon(IconName::ArrowLeft)
+                                .label(crate::locale::t(cx, "transfer.sample.back"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sample_table = None;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+            pane = if self.previewing && sample_open {
+                pane.child(gpui_component::spinner::Spinner::new().small())
+                    .child(crate::locale::t(cx, "transfer.previewing"))
+            } else if sample_open && self.sample_failed {
+                pane.child(crate::locale::t(cx, "transfer.sample.failed"))
+                    .child(
+                        Button::new("transfer-retry-sample")
+                            .ghost()
+                            .icon(crate::assets::refresh_icon())
+                            .label(crate::locale::t(cx, "transfer.catalog_retry"))
+                            .on_click(cx.listener(|this, _, _, cx| this.preview_sample(cx))),
+                    )
+            } else if sample_open && self.preview.rows.is_empty() && self.preview.columns.is_empty()
+            {
+                pane.child(crate::locale::t(cx, "transfer.sample.empty"))
+            } else {
+                pane.child(self.render_preview(cx))
+                    .when(sample_open && self.preview.rows.is_empty(), |pane| {
+                        pane.child(crate::locale::t(cx, "transfer.sample.empty"))
+                    })
+            };
+            div()
+                .h_flex()
+                .items_start()
+                .gap_3()
+                .min_w_0()
+                .child(self.scroll_form(body, height).flex_1())
+                .child(pane)
+        } else {
+            self.scroll_form(body, height)
+        }
     }
 }

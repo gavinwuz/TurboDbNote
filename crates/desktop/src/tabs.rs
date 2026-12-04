@@ -26,6 +26,7 @@ pub struct CloseTabs {
 pub struct NewNote(pub String);
 #[derive(Clone)]
 pub enum LayoutAction {
+    Tool(usize),
     Detach(String),
     Activate(String),
     Select(String),
@@ -196,7 +197,11 @@ pub fn title(
         .w_full()
         .min_w_0()
         .gap_1()
-        .child(Icon::new(icon))
+        .child(if name == "utilities" {
+            Icon::default().path("icons/tools-crossed.svg")
+        } else {
+            Icon::new(icon)
+        })
         .child(
             div()
                 .max_w(px(title_width(cx)))
@@ -676,6 +681,9 @@ fn grouping_menu(mut menu: PopupMenu, name: &str, cx: &App) -> PopupMenu {
                 move |_, _, cx| {
                     let mut g = gpui_component::dock::tab_groups(cx);
                     g.assign(std::slice::from_ref(&key), id);
+                    if let Some(group) = g.groups.iter_mut().find(|g| g.id == id) {
+                        group.collapsed = true;
+                    }
                     group_commit(g, cx);
                 },
             ),
@@ -702,18 +710,33 @@ pub(crate) fn group_menu(mut menu: PopupMenu, id: u64, cx: &App) -> PopupMenu {
     {
         let title = group_title(key, cx);
         let key = key.clone();
-        menu = menu.item(
-            PopupMenuItem::new(title)
-                .icon(
+        let name = key.clone();
+        menu = menu.item(PopupMenuItem::element(move |_, cx| {
+            let icon = if name.starts_with("note-") {
+                crate::assets::note_icon(2, cx)
+            } else {
+                Icon::new(
                     cx.global::<TabRouter>()
                         .2
                         .iter()
-                        .find(|n| n.key == key)
+                        .find(|n| n.key == name)
                         .map(|n| n.icon.clone())
                         .unwrap_or(IconName::File),
                 )
-                .on_click(move |_, _, cx| layout(LayoutAction::SelectGrouped(key.clone()), cx)),
-        );
+                .into_any_element()
+            };
+            let key = name.clone();
+            div()
+                .id(SharedString::from(format!("group-member-{name}")))
+                .h_flex()
+                .gap_2()
+                .items_center()
+                .child(icon)
+                .child(title.clone())
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    layout(LayoutAction::SelectGrouped(key.clone()), cx);
+                })
+        }));
     }
     menu = menu.separator();
 

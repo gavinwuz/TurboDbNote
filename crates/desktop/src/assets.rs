@@ -131,6 +131,7 @@ impl AssetSource for Assets {
             "icons/db-sqlite.svg" => Some(include_bytes!("../assets/icons/db-sqlite.svg")),
             "icons/db-clickhouse.svg" => Some(include_bytes!("../assets/icons/db-clickhouse.svg")),
             "icons/db-redis.svg" => Some(include_bytes!("../assets/icons/db-redis.svg")),
+            "icons/tools-crossed.svg" => Some(include_bytes!("../assets/icons/tools-crossed.svg")),
             "icons/data-note.svg" => Some(include_bytes!("../assets/icons/data-note.svg")),
             "icons/database.svg" => Some(include_bytes!("../assets/icons/database.svg")),
             "icons/stop.svg" => Some(include_bytes!("../assets/icons/stop.svg")),

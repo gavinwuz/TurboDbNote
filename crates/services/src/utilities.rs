@@ -1,0 +1,772 @@
+//! Bounded, local-only developer utilities. Inputs are never logged or persisted.
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use chrono::TimeZone;
+use sha2::Digest;
+use std::{io::Cursor, str::FromStr};
+pub const LIMIT: usize = 1_048_576;
+pub const KINDS: [&str; 8] = [
+    "compare",
+    "jwt",
+    "timestamp",
+    "hash",
+    "json",
+    "cron",
+    "image",
+    "qr",
+];
+pub struct Output {
+    pub text: String,
+    pub image: Option<Vec<u8>>,
+}
+#[derive(Clone)]
+pub struct DiffLine {
+    pub changed: bool,
+    pub left_number: Option<usize>,
+    pub right_number: Option<usize>,
+    pub left: String,
+    pub right: String,
+    pub left_spans: Vec<std::ops::Range<usize>>,
+    pub right_spans: Vec<std::ops::Range<usize>>,
+}
+pub fn diff_lines(left: &str, right: &str) -> Result<Vec<DiffLine>, String> {
+    if left.len() > LIMIT
+        || right.len() > LIMIT
+        || left.lines().count() + right.lines().count() > 20000
+    {
+        return Err("tools.limit".into());
+    }
+    let diff = similar::TextDiff::configure()
+        .timeout(std::time::Duration::from_secs(2))
+        .diff_lines(left, right);
+    let mut lines = Vec::new();
+    let mut deleted = Vec::new();
+    let mut inserted = Vec::new();
+    let flush = |deleted: &mut Vec<(usize, String)>,
+                 inserted: &mut Vec<(usize, String)>,
+                 lines: &mut Vec<DiffLine>| {
+        for i in 0..deleted.len().max(inserted.len()) {
+            let left = deleted.get(i);
+            let right = inserted.get(i);
+            let l = left.map(|(_, text)| text.clone()).unwrap_or_default();
+            let r = right.map(|(_, text)| text.clone()).unwrap_or_default();
+            let d = similar::TextDiff::configure()
+                .timeout(std::time::Duration::from_millis(30))
+                .diff_chars(&l, &r);
+            let (mut lo, mut ro) = (0, 0);
+            let (mut ls, mut rs) = (vec![], vec![]);
+            for c in d.iter_all_changes() {
+                let n = c.value().len();
+                match c.tag() {
+                    similar::ChangeTag::Delete => {
+                        ls.push(lo..lo + n);
+                        lo += n;
+                    }
+                    similar::ChangeTag::Insert => {
+                        rs.push(ro..ro + n);
+                        ro += n;
+                    }
+                    _ => {
+                        lo += n;
+                        ro += n;
+                    }
+                }
+            }
+            lines.push(DiffLine {
+                changed: true,
+                left_number: left.map(|(number, _)| *number),
+                right_number: right.map(|(number, _)| *number),
+                left: l,
+                right: r,
+                left_spans: ls,
+                right_spans: rs,
+            });
+        }
+        deleted.clear();
+        inserted.clear();
+    };
+    for change in diff.iter_all_changes() {
+        let text = change.value().trim_end_matches(['\r', '\n']).to_string();
+        match change.tag() {
+            similar::ChangeTag::Delete => {
+                deleted.extend(change.old_index().map(|index| (index + 1, text)))
+            }
+            similar::ChangeTag::Insert => {
+                inserted.extend(change.new_index().map(|index| (index + 1, text)))
+            }
+            _ => {
+                flush(&mut deleted, &mut inserted, &mut lines);
+                lines.push(DiffLine {
+                    changed: false,
+                    left_number: change.old_index().map(|index| index + 1),
+                    right_number: change.new_index().map(|index| index + 1),
+                    left: text.clone(),
+                    right: text,
+                    left_spans: vec![],
+                    right_spans: vec![],
+                });
+            }
+        }
+    }
+    flush(&mut deleted, &mut inserted, &mut lines);
+    Ok(lines)
+}
+fn output(text: String) -> Output {
+    Output { text, image: None }
+}
+fn fail() -> String {
+    "tools.invalid".into()
+}
+pub fn url_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+pub fn url_decode(text: &str, form: bool) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let pair = bytes.get(i + 1..i + 3).ok_or_else(fail)?;
+                let n = std::str::from_utf8(pair)
+                    .ok()
+                    .and_then(|s| u8::from_str_radix(s, 16).ok())
+                    .ok_or_else(fail)?;
+                out.push(n);
+                i += 3;
+            }
+            b'+' if form => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| fail())
+}
+pub fn selection(text: &str, mode: usize) -> Result<String, String> {
+    if text.len() > LIMIT {
+        return Err("tools.limit".into());
+    }
+    match mode {
+        0 => serde_json::to_string(text).map_err(|_| fail()),
+        1 => Ok(url_encode(text)),
+        2 => url_decode(text, false),
+        3 => url_decode(text, true),
+        _ => Err(fail()),
+    }
+}
+pub fn format(text: &str, url: bool) -> Result<String, String> {
+    if text.len() > LIMIT {
+        return Err("tools.limit".into());
+    }
+    if url {
+        Ok(text.replace('?', "?\n").replace('&', "&\n"))
+    } else {
+        crate::database::sql_assist::format(Some(crate::DatabaseKind::MySql), text)
+            .map_err(|_| fail())
+    }
+}
+pub const HASH_ALGORITHMS: [&str; 4] = ["MD5", "SHA1", "SHA256", "SHA512"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HashMode {
+    Plain,
+    Hmac,
+    AppendKey,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HashEncoding {
+    Hex,
+    UpperHex,
+    Base64,
+}
+
+pub fn hash_text(
+    algorithm: &str,
+    input: &str,
+    key: &str,
+    mode: HashMode,
+    encoding: HashEncoding,
+) -> Result<String, String> {
+    if input.len() > LIMIT || key.len() > 4096 {
+        return Err("tools.limit".into());
+    }
+    macro_rules! digest {
+        ($ty:ty) => {{
+            let mut d = <$ty>::new();
+            d.update(input.as_bytes());
+            if mode == HashMode::AppendKey {
+                d.update(key.as_bytes());
+            }
+            d.finalize().to_vec()
+        }};
+    }
+    macro_rules! hmac {
+        ($ty:ty) => {{
+            use hmac::Mac;
+            let mut d =
+                <hmac::Hmac<$ty> as Mac>::new_from_slice(key.as_bytes()).map_err(|_| fail())?;
+            d.update(input.as_bytes());
+            d.finalize().into_bytes().to_vec()
+        }};
+    }
+    let value = match (algorithm, mode == HashMode::Hmac) {
+        ("MD5", false) => digest!(md5::Md5),
+        ("SHA1", false) => digest!(sha1::Sha1),
+        ("SHA256", false) => digest!(sha2::Sha256),
+        ("SHA512", false) => digest!(sha2::Sha512),
+        ("MD5", true) => hmac!(md5::Md5),
+        ("SHA1", true) => hmac!(sha1::Sha1),
+        ("SHA256", true) => hmac!(sha2::Sha256),
+        ("SHA512", true) => hmac!(sha2::Sha512),
+        _ => return Err(fail()),
+    };
+    Ok(match encoding {
+        HashEncoding::Hex => value.iter().map(|byte| format!("{byte:02x}")).collect(),
+        HashEncoding::UpperHex => value.iter().map(|byte| format!("{byte:02X}")).collect(),
+        HashEncoding::Base64 => STANDARD.encode(value),
+    })
+}
+
+pub fn format_json(input: &str, indent: &str, sorted: bool) -> Result<String, String> {
+    use serde::Serialize;
+
+    if input.len() > LIMIT {
+        return Err("tools.limit".into());
+    }
+    let mut value: serde_json::Value = serde_json::from_str(input).map_err(|_| fail())?;
+    if sorted {
+        value.sort_all_objects();
+    }
+    if indent.is_empty() {
+        return serde_json::to_string(&value).map_err(|_| fail());
+    }
+    let mut bytes = Vec::new();
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
+    let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, formatter);
+    value.serialize(&mut serializer).map_err(|_| fail())?;
+    String::from_utf8(bytes).map_err(|_| fail())
+}
+
+pub fn run(
+    kind: &str,
+    input: &str,
+    right: &str,
+    option: &str,
+    key: &str,
+) -> Result<Output, String> {
+    if input.len() > LIMIT || right.len() > LIMIT || key.len() > 4096 {
+        return Err("tools.limit".into());
+    }
+    match kind {
+        "compare" => {
+            if input.lines().count() + right.lines().count() > 20000 {
+                return Err("tools.limit".into());
+            }
+            let diff = similar::TextDiff::configure()
+                .timeout(std::time::Duration::from_secs(2))
+                .diff_lines(input, right);
+            let mut text = String::new();
+            for change in diff.iter_all_changes() {
+                text.push(match change.tag() {
+                    similar::ChangeTag::Delete => '-',
+                    similar::ChangeTag::Insert => '+',
+                    _ => ' ',
+                });
+                text.push_str(change.value());
+                if !change.value().ends_with('\n') {
+                    text.push('\n');
+                }
+                if text.len() > LIMIT * 2 {
+                    return Err("tools.limit".into());
+                }
+            }
+            Ok(output(text))
+        }
+        "jwt" => {
+            let parts = input.trim().split('.').collect::<Vec<_>>();
+            if parts.len() != 3 {
+                return Err(fail());
+            }
+            let decode = |s: &str| -> Result<serde_json::Value, String> {
+                serde_json::from_slice(
+                    &URL_SAFE_NO_PAD
+                        .decode(s.trim_end_matches('='))
+                        .map_err(|_| fail())?,
+                )
+                .map_err(|_| fail())
+            };
+            let payload = decode(parts[1])?;
+            let dates = ["iat", "nbf", "exp"]
+                .into_iter()
+                .filter_map(|key| {
+                    payload
+                        .get(key)
+                        .and_then(|v| v.as_i64())
+                        .and_then(|n| chrono::DateTime::from_timestamp(n, 0))
+                        .map(|date| (key, date.to_rfc3339()))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let value =
+                serde_json::json!({"header":decode(parts[0])?,"payload":payload,"times_utc":dates});
+            Ok(output(
+                serde_json::to_string_pretty(&value).map_err(|_| fail())?,
+            ))
+        }
+        "timestamp" => {
+            let now = chrono::Utc::now();
+            let date = if input.trim().is_empty() {
+                now
+            } else if let Ok(n) = input.trim().parse::<i64>() {
+                if option == "seconds" || option == "auto" && n.unsigned_abs() < 100_000_000_000 {
+                    chrono::DateTime::from_timestamp(n, 0)
+                } else {
+                    chrono::DateTime::from_timestamp_millis(n)
+                }
+                .ok_or_else(fail)?
+            } else if let Ok(date) = chrono::DateTime::parse_from_rfc3339(input.trim()) {
+                date.to_utc()
+            } else {
+                let date = chrono::NaiveDateTime::parse_from_str(input.trim(), "%Y-%m-%d %H:%M:%S")
+                    .map_err(|_| fail())?;
+                chrono::Local
+                    .from_local_datetime(&date)
+                    .single()
+                    .ok_or_else(fail)?
+                    .to_utc()
+            };
+            Ok(output(format!(
+                "UTC: {}\nLocal: {}\nSeconds: {}\nMilliseconds: {}",
+                date.to_rfc3339(),
+                date.with_timezone(&chrono::Local).to_rfc3339(),
+                date.timestamp(),
+                date.timestamp_millis()
+            )))
+        }
+        "hash" => {
+            let (algorithm, suffix) = option.split_once(':').unwrap_or((option, ""));
+            let mode = match suffix {
+                "+key" => HashMode::AppendKey,
+                "HMAC" => HashMode::Hmac,
+                _ => HashMode::Plain,
+            };
+            Ok(output(hash_text(
+                algorithm,
+                input,
+                key,
+                mode,
+                HashEncoding::Hex,
+            )?))
+        }
+        "json" => Ok(output(format_json(
+            input,
+            if option == "compact" { "" } else { "  " },
+            false,
+        )?)),
+        "cron" => {
+            let mut fields = input
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let expected = match option {
+                "5" => 5,
+                "6" => 6,
+                "7" => 7,
+                _ => return Err(fail()),
+            };
+            if fields.len() != expected {
+                return Err(fail());
+            }
+            let unix = option == "5";
+            if unix {
+                fields.insert(0, "0".into());
+                fields[5] = unix_weekdays(&fields[5])?;
+            }
+            let mut expressions = vec![fields.join(" ")];
+            if unix && fields[3] != "*" && fields[5] != "*" {
+                let mut a = fields.clone();
+                a[3] = "*".into();
+                let mut b = fields;
+                b[5] = "*".into();
+                expressions = vec![a.join(" "), b.join(" ")];
+            }
+            let mut times = Vec::new();
+            for expression in expressions {
+                let schedule = cron::Schedule::from_str(&expression).map_err(|_| fail())?;
+                if right == "UTC" {
+                    times.extend(
+                        schedule
+                            .upcoming(chrono::Utc)
+                            .take(10)
+                            .map(|t| t.to_rfc3339()),
+                    );
+                } else {
+                    times.extend(
+                        schedule
+                            .upcoming(chrono::Local)
+                            .take(10)
+                            .map(|t| t.to_rfc3339()),
+                    );
+                }
+            }
+            times.sort();
+            times.dedup();
+            times.truncate(10);
+            Ok(output(times.join("\n")))
+        }
+        "image" => {
+            let data = input
+                .trim()
+                .split_once(',')
+                .filter(|(h, _)| h.starts_with("data:image/") && h.ends_with(";base64"))
+                .map_or(input.trim(), |(_, d)| d);
+            let bytes = STANDARD
+                .decode(
+                    data.chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>(),
+                )
+                .map_err(|_| fail())?;
+            image_output(&bytes)
+        }
+        "qr" => {
+            if option == "decode" {
+                let bytes = STANDARD
+                    .decode(
+                        input
+                            .trim()
+                            .split_once(',')
+                            .map_or(input.trim(), |(_, s)| s),
+                    )
+                    .map_err(|_| fail())?;
+                let image = bounded_image(&bytes)?.to_luma8();
+                let mut prepared = rqrr::PreparedImage::prepare(image);
+                let text = prepared
+                    .detect_grids()
+                    .into_iter()
+                    .filter_map(|g| g.decode().ok().map(|(_, s)| s))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.is_empty() {
+                    return Err(fail());
+                }
+                return Ok(output(text));
+            }
+            let code = qrcode::QrCode::new(input.as_bytes()).map_err(|_| fail())?;
+            let image = code
+                .render::<image::Luma<u8>>()
+                .min_dimensions(320, 320)
+                .build();
+            let mut bytes = Cursor::new(Vec::new());
+            image
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .map_err(|_| fail())?;
+            Ok(Output {
+                text: input.into(),
+                image: Some(bytes.into_inner()),
+            })
+        }
+        _ => Err(fail()),
+    }
+}
+fn unix_weekdays(field: &str) -> Result<String, String> {
+    if field == "*" || field.chars().any(|c| c.is_ascii_alphabetic()) {
+        return Ok(field.into());
+    }
+    let mut days = std::collections::BTreeSet::new();
+    for part in field.split(',') {
+        let (base, step) = part.split_once('/').map_or((part, Ok(1u8)), |(b, s)| {
+            (b, s.parse::<u8>().map_err(|_| fail()))
+        });
+        let step = step?;
+        if step == 0 {
+            return Err(fail());
+        }
+        let (start, end) = if base == "*" {
+            (0, 6)
+        } else if let Some((a, b)) = base.split_once('-') {
+            (
+                a.parse::<u8>().map_err(|_| fail())?,
+                b.parse::<u8>().map_err(|_| fail())?,
+            )
+        } else {
+            let d = base.parse::<u8>().map_err(|_| fail())?;
+            (d, d)
+        };
+        if start > end || end > 7 {
+            return Err(fail());
+        }
+        for day in (start..=end).step_by(step as usize) {
+            days.insert(day % 7 + 1);
+        }
+    }
+    Ok(days
+        .into_iter()
+        .map(|d| d.to_string())
+        .collect::<Vec<_>>()
+        .join(","))
+}
+fn bounded_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| fail())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().map_err(|_| fail())
+}
+pub fn image_output(bytes: &[u8]) -> Result<Output, String> {
+    let image = bounded_image(bytes)?;
+    let mut png = Cursor::new(Vec::new());
+    image
+        .write_to(&mut png, image::ImageFormat::Png)
+        .map_err(|_| fail())?;
+    Ok(Output {
+        text: format!("{} × {}", image.width(), image.height()),
+        image: Some(png.into_inner()),
+    })
+}
+pub fn html_table(html: &str) -> Option<(String, bool)> {
+    if html.len() > LIMIT {
+        return None;
+    }
+    let document = scraper::Html::parse_fragment(html);
+    let selector = |s| scraper::Selector::parse(s).ok();
+    let table = document.select(&selector("table")?).next()?;
+    let mut rows = Vec::new();
+    let mut merged = false;
+    for row in table.select(&selector("tr")?).take(1001) {
+        let mut cells = Vec::new();
+        for cell in row.select(&selector("th,td")?).take(257) {
+            merged |= cell.value().attr("rowspan").is_some_and(|v| v != "1")
+                || cell.value().attr("colspan").is_some_and(|v| v != "1");
+            cells.push(
+                cell.text()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('|', "\\|")
+                    .replace(['\n', '\r'], " "),
+            );
+        }
+        if !cells.is_empty() {
+            rows.push(cells);
+        }
+    }
+    if rows.is_empty() || rows.len() > 1000 {
+        return None;
+    }
+    let width = rows.iter().map(Vec::len).max()?;
+    if width > 256 {
+        return None;
+    }
+    let first_has_header = table
+        .select(&selector("tr")?)
+        .next()
+        .is_some_and(|row| row.select(&selector("th").unwrap()).next().is_some());
+    if !first_has_header {
+        rows.insert(0, (1..=width).map(|n| n.to_string()).collect());
+    }
+    let mut out = String::new();
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.resize(width, String::new());
+        out.push_str(&format!("| {} |\n", row.join(" | ")));
+        if i == 0 {
+            out.push_str(&format!("| {} |\n", vec!["---"; width].join(" | ")));
+        }
+    }
+    Some((out, merged))
+}
+pub fn base64_image(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn escaping_is_roundtrip() {
+        let s = "a\n\"b\\c中文+";
+        assert_eq!(
+            serde_json::from_str::<String>(&selection(s, 0).unwrap()).unwrap(),
+            s
+        );
+        assert_eq!(url_decode(&url_encode(s), false).unwrap(), s);
+        assert_eq!(url_decode("a+b", false).unwrap(), "a+b");
+        assert!(url_decode("%XZ", false).is_err());
+    }
+    #[test]
+    fn hashes_and_tables() {
+        assert_eq!(
+            run("hash", "abc", "", "MD5", "").unwrap().text,
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        let (s, merged) = html_table(
+            "<table><tr><th>A</th><th>B</th></tr><tr><td>a|b</td><td>&amp;</td></tr></table>",
+        )
+        .unwrap();
+        assert!(s.contains("a\\|b"));
+        assert!(s.contains("---"));
+        assert!(!merged);
+    }
+    #[test]
+    fn hash_modes_and_encodings_cover_all_algorithms() {
+        for (algorithm, length) in HASH_ALGORITHMS.into_iter().zip([16, 20, 32, 64]) {
+            for mode in [HashMode::Plain, HashMode::Hmac, HashMode::AppendKey] {
+                let hex = hash_text(algorithm, "abc", "key", mode, HashEncoding::Hex).unwrap();
+                let upper =
+                    hash_text(algorithm, "abc", "key", mode, HashEncoding::UpperHex).unwrap();
+                let encoded =
+                    hash_text(algorithm, "abc", "key", mode, HashEncoding::Base64).unwrap();
+                let bytes = STANDARD.decode(encoded).unwrap();
+                assert_eq!(bytes.len(), length);
+                assert_eq!(
+                    hex,
+                    bytes
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                );
+                assert_eq!(upper, hex.to_ascii_uppercase());
+            }
+        }
+    }
+
+    #[test]
+    fn json_formats_with_custom_indent_and_sorts_nested_objects_only_when_enabled() {
+        let input = r#"{"z":[{"b":1,"a":2}],"a":0}"#;
+        assert_eq!(format_json(input, "", false).unwrap(), input);
+        assert_eq!(
+            format_json(input, "", true).unwrap(),
+            r#"{"a":0,"z":[{"a":2,"b":1}]}"#
+        );
+        assert_eq!(
+            format_json(r#"{"z":1,"a":2}"#, "\t", false).unwrap(),
+            "{\n\t\"z\": 1,\n\t\"a\": 2\n}"
+        );
+    }
+    #[test]
+    fn json_jwt_timestamp_and_cron() {
+        assert_eq!(
+            run("json", " {\"x\": 1}", "", "compact", "").unwrap().text,
+            "{\"x\":1}"
+        );
+        assert!(run("json", "{broken", "", "pretty", "").is_err());
+        let jwt = format!(
+            "{}.{}.fixture",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#),
+            URL_SAFE_NO_PAD.encode(br#"{"exp":0}"#)
+        );
+        let decoded = run("jwt", &jwt, "", "", "").unwrap().text;
+        assert!(decoded.contains("1970-01-01"));
+        assert!(
+            run("timestamp", "0", "", "seconds", "")
+                .unwrap()
+                .text
+                .contains("1970-01-01T00:00:00")
+        );
+        assert!(
+            run("cron", "0 * * * *", "UTC", "5", "")
+                .unwrap()
+                .text
+                .lines()
+                .count()
+                >= 10
+        );
+        assert!(run("cron", "0 * * * *", "UTC", "6", "").is_err());
+        assert_eq!(
+            run(
+                "hash",
+                "The quick brown fox jumps over the lazy dog",
+                "",
+                "SHA256:HMAC",
+                "key"
+            )
+            .unwrap()
+            .text,
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+        );
+        assert!(
+            html_table("<table><tr><td colspan='2'>x</td></tr></table>")
+                .unwrap()
+                .1
+        );
+    }
+    #[test]
+    fn unix_weekday_numbering_is_explicit() {
+        assert_eq!(unix_weekdays("0,7").unwrap(), "1");
+        assert_eq!(unix_weekdays("1-5").unwrap(), "2,3,4,5,6");
+        assert_eq!(unix_weekdays("*/2").unwrap(), "1,3,5,7");
+        assert!(unix_weekdays("8").is_err());
+    }
+    #[test]
+    fn inline_diff_keeps_unicode_offsets_and_aligned_lines() {
+        let lines = diff_lines("中文 old\nunchanged", "中文 new\nunchanged").unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].left, "中文 old");
+        assert_eq!(lines[0].right, "中文 new");
+        assert!(
+            lines[0]
+                .left_spans
+                .iter()
+                .all(|r| lines[0].left.is_char_boundary(r.start)
+                    && lines[0].left.is_char_boundary(r.end))
+        );
+        assert!(!lines[0].left_spans.is_empty());
+        assert!(lines[1].left_spans.is_empty());
+    }
+    #[test]
+    fn diff_keeps_source_numbers_for_missing_and_blank_lines() {
+        let lines = diff_lines("keep\nremove\nanchor\nend", "keep\nanchor\n\nend").unwrap();
+        let numbers: Vec<_> = lines
+            .iter()
+            .map(|line| (line.left_number, line.right_number, line.changed))
+            .collect();
+        assert_eq!(
+            numbers,
+            [
+                (Some(1), Some(1), false),
+                (Some(2), None, true),
+                (Some(3), Some(2), false),
+                (None, Some(3), true),
+                (Some(4), Some(4), false),
+            ]
+        );
+        assert!(lines[3].right.is_empty());
+    }
+    #[test]
+    fn qr_roundtrip() {
+        let generated = run("qr", "local fixture", "", "generate", "").unwrap();
+        assert_eq!(
+            run(
+                "qr",
+                &STANDARD.encode(generated.image.unwrap()),
+                "",
+                "decode",
+                ""
+            )
+            .unwrap()
+            .text,
+            "local fixture"
+        );
+    }
+}

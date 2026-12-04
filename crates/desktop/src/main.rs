@@ -59,8 +59,11 @@ mod table_view;
 mod tabs;
 mod task_list;
 use turbodbn_services::database::transfer;
+mod http_tool;
+mod time_tool;
 mod typography;
 mod updates;
+mod utilities;
 #[cfg(target_os = "windows")]
 mod windows_icon;
 #[cfg(target_os = "windows")]

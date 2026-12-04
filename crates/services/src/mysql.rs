@@ -722,10 +722,19 @@ mod tests {
     fn metadata_text_decodes_binary_flagged_utf8_without_lossy_fallback() {
         fn packet(socket: &mut std::net::TcpStream, seq: u8, bytes: &[u8]) {
             let length = (bytes.len() as u32).to_le_bytes();
-            socket
+            // A client rejecting invalid UTF-8 may close before the trailing packet.
+            // Valid-response assertions below still fail if required data is not delivered.
+            let result = socket
                 .write_all(&[length[0], length[1], length[2], seq])
-                .unwrap();
-            socket.write_all(bytes).unwrap();
+                .and_then(|_| socket.write_all(bytes));
+            if let Err(error) = result {
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                ));
+            }
         }
         fn read_packet(socket: &mut std::net::TcpStream) -> std::io::Result<Vec<u8>> {
             let mut header = [0; 4];

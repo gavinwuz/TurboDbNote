@@ -157,4 +157,6 @@ pub mod timeout_policy;
 
 mod bundle_download;
 
+pub mod http_tool;
 pub mod note_images;
+pub mod utilities;

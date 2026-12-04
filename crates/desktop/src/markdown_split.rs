@@ -75,6 +75,18 @@ impl CellView {
             window,
             cx,
         )
+        .code_block_actions(|block, _, cx| {
+            let code = block.code().to_string();
+            Button::new("md-copy-code")
+                .ghost()
+                .icon(IconName::Copy)
+                .tooltip(t(cx, "tools.copy_code"))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                    crate::feedback::success(t(cx, "tools.copied"), cx);
+                })
+        })
         .selectable(true)
         .scrollable(true)
         .scrollbar_visible(false);

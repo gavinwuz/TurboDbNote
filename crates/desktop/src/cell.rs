@@ -3478,13 +3478,17 @@ impl Render for CellView {
                 ),
             );
         }
-        if editing && sql {
+        if editing {
             let owner = cx.entity().downgrade();
             self.editor.update(cx, |input, _| {
                 input.set_context_menu_extension(move |mut menu, _, cx| {
                     let Some(view) = owner.upgrade() else {
                         return menu;
                     };
+                    menu = crate::utilities::selection_menu(menu, view.read(cx).editor.clone(), cx);
+                    if !view.read(cx).cell.content.is_editable_sql() {
+                        return menu;
+                    }
                     menu = menu.separator();
                     for (action, key) in [
                         (0, "sql_tables.caret"),
@@ -3624,6 +3628,18 @@ impl Render for CellView {
                     window,
                     cx,
                 )
+                .code_block_actions(|block, _, cx| {
+                    let code = block.code().to_string();
+                    Button::new("md-copy-code")
+                        .ghost()
+                        .icon(IconName::Copy)
+                        .tooltip(t(cx, "tools.copy_code"))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                            crate::feedback::success(t(cx, "tools.copied"), cx);
+                        })
+                })
                 .selectable(true)
                 .into_any_element();
                 let attachments =

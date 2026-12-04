@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy)]
 pub enum Kind {
+    Http,
     Note,
     Connection,
     Query,
@@ -26,6 +27,7 @@ pub enum Kind {
 impl Kind {
     pub fn key(self) -> &'static str {
         match self {
+            Self::Http => "output.operation.http",
             Self::Note => "output.operation.note",
             Self::Connection => "output.operation.connection",
             Self::Query => "output.operation.query",
@@ -40,6 +42,7 @@ impl Kind {
     }
     fn code(self) -> &'static str {
         match self {
+            Self::Http => "http",
             Self::Note => "note",
             Self::Connection => "connection",
             Self::Query => "query",

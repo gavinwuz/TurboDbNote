@@ -167,8 +167,19 @@ async fn data_columns_on(
     db: &mut sqlx::MySqlConnection,
     table: &str,
 ) -> Result<Vec<DataColumn>, String> {
+    let columns = read_data_columns(db, table).await?;
+    if columns.is_empty() {
+        return Err("transfer.native.schema".into());
+    }
+    Ok(columns)
+}
+
+async fn read_data_columns(
+    db: &mut sqlx::MySqlConnection,
+    table: &str,
+) -> Result<Vec<DataColumn>, String> {
     let rows=sqlx::query("SELECT COLUMN_NAME,COLUMN_TYPE,CHARACTER_SET_NAME,COLLATION_NAME,CAST(COLUMN_KEY AS CHAR CHARACTER SET utf8mb4),CAST(IS_NULLABLE AS CHAR CHARACTER SET utf8mb4),COLUMN_DEFAULT,EXTRA FROM information_schema.COLUMNS WHERE BINARY TABLE_SCHEMA=BINARY DATABASE() AND BINARY TABLE_NAME=BINARY ? ORDER BY ORDINAL_POSITION LIMIT 2001").bind(table).fetch_all(&mut *db).await.map_err(fail)?;
-    if rows.is_empty() || rows.len() > 2000 {
+    if rows.len() > 2000 {
         return Err("transfer.native.schema".into());
     }
     rows.iter()
@@ -250,6 +261,46 @@ fn mapping(from: &[DataColumn], to: &[DataColumn], mode: WriteMode) -> Result<()
     }
     Ok(())
 }
+pub(super) fn has_secondary_unique_key(endpoint: &Endpoint, table: &str) -> Result<bool, String> {
+    let literal = crate::database::workbench::literal_for(DatabaseKind::MySql, table);
+    query(endpoint, &format!("SELECT COUNT(*) FROM information_schema.STATISTICS WHERE BINARY TABLE_SCHEMA=BINARY DATABASE() AND BINARY TABLE_NAME=BINARY {literal} AND NON_UNIQUE=0 AND BINARY INDEX_NAME<>BINARY 'PRIMARY'"))
+        .map(|count| count.trim() != "0")
+}
+
+pub(super) fn upsert_issue(
+    source: &Endpoint,
+    target: &Endpoint,
+    table: &str,
+    schema_mode: Option<SchemaMode>,
+    c: &Control,
+) -> Result<Option<super::UpsertIssue>, String> {
+    use super::UpsertIssue;
+    let from = data_columns(source, table, c)?;
+    if !from.iter().any(|column| column.primary) {
+        return Ok(Some(UpsertIssue::SourcePrimary));
+    }
+    let checked = if schema_mode == Some(SchemaMode::Synchronize) {
+        source
+    } else {
+        let to = run(target, c, async {
+            let mut db = connect(target).await?;
+            read_data_columns(&mut db, table).await
+        })?;
+        if to.is_empty() {
+            if schema_mode != Some(SchemaMode::CreateMissing) {
+                return Ok(Some(UpsertIssue::TargetMissing));
+            }
+            source
+        } else {
+            if mapping(&from, &to, WriteMode::Upsert).is_err() {
+                return Ok(Some(UpsertIssue::Mismatch));
+            }
+            target
+        }
+    };
+    Ok(has_secondary_unique_key(checked, table)?.then_some(UpsertIssue::SecondaryUnique))
+}
+
 pub(super) fn validate_data(
     source: &Endpoint,
     target: &Endpoint,
@@ -274,9 +325,8 @@ pub(super) fn validate_data(
         let from = data_columns(source, table, c)?;
         let to = data_columns(target, table, c)?;
         mapping(&from, &to, options.write_mode)?;
-        if options.write_mode == WriteMode::Upsert {
-            let literal = crate::database::workbench::literal_for(DatabaseKind::MySql, table);
-            if query(target,&format!("SELECT COUNT(*) FROM information_schema.STATISTICS WHERE BINARY TABLE_SCHEMA=BINARY DATABASE() AND BINARY TABLE_NAME=BINARY {literal} AND NON_UNIQUE=0 AND BINARY INDEX_NAME<>BINARY 'PRIMARY'"))?.trim()!="0"{return Err("transfer.native.primary".into());}
+        if options.write_mode == WriteMode::Upsert && has_secondary_unique_key(target, table)? {
+            return Err("transfer.native.primary".into());
         }
     }
     Ok(selected)
@@ -477,9 +527,9 @@ pub fn plan(
             if !desired.columns.iter().any(|col| col.primary) {
                 return Err("transfer.native.primary".into());
             }
-            let table_literal =
-                crate::database::workbench::literal_for(DatabaseKind::MySql, &table);
-            if query(source,&format!("SELECT COUNT(*) FROM information_schema.STATISTICS WHERE BINARY TABLE_SCHEMA=BINARY DATABASE() AND BINARY TABLE_NAME=BINARY {table_literal} AND NON_UNIQUE=0 AND BINARY INDEX_NAME<>BINARY 'PRIMARY'"))?.trim()!="0" {return Err("transfer.native.primary".into());}
+            if has_secondary_unique_key(source, &table)? {
+                return Err("transfer.native.primary".into());
+            }
         }
 
         let current = if target_names.contains(&table) {

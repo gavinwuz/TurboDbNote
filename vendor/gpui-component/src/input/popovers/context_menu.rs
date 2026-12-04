@@ -49,45 +49,49 @@ impl InputState {
 
         let action_context = self.focus_handle.clone();
         let extension = self.menu_extension.clone();
-        self.mouse_context_menu.update(cx, |this, cx| {
-            this.mouse_position = event.position;
-            this.menu.update(cx, |menu, cx| {
-                let new_menu = PopupMenu::new(cx)
-                    .when(is_code_editor, |m| {
-                        m.menu_with_enable(
-                            t!("Input.Go to Definition"),
-                            Box::new(input::GoToDefinition),
-                            has_goto_definition,
-                        )
+        let menu_view = self.mouse_context_menu.clone();
+        let position = event.position;
+        window.defer(cx, move |window, cx| {
+            menu_view.update(cx, |this, cx| {
+                this.mouse_position = position;
+                this.menu.update(cx, |menu, cx| {
+                    let new_menu = PopupMenu::new(cx)
+                        .when(is_code_editor, |m| {
+                            m.menu_with_enable(
+                                t!("Input.Go to Definition"),
+                                Box::new(input::GoToDefinition),
+                                has_goto_definition,
+                            )
+                            .menu_with_enable(
+                                t!("Input.Show Code Actions"),
+                                Box::new(input::ToggleCodeActions),
+                                has_code_action,
+                            )
+                            .separator()
+                        })
                         .menu_with_enable(
-                            t!("Input.Show Code Actions"),
-                            Box::new(input::ToggleCodeActions),
-                            has_code_action,
+                            t!("Input.Cut"),
+                            Box::new(input::Cut),
+                            is_enable && is_selected,
                         )
+                        .menu_with_enable(t!("Input.Copy"), Box::new(input::Copy), is_selected)
+                        .menu_with_enable(t!("Input.Paste"), Box::new(input::Paste), has_paste)
                         .separator()
-                    })
-                    .menu_with_enable(
-                        t!("Input.Cut"),
-                        Box::new(input::Cut),
-                        is_enable && is_selected,
-                    )
-                    .menu_with_enable(t!("Input.Copy"), Box::new(input::Copy), is_selected)
-                    .menu_with_enable(t!("Input.Paste"), Box::new(input::Paste), has_paste)
-                    .separator()
-                    .menu(t!("Input.Select All"), Box::new(input::SelectAll));
+                        .menu(t!("Input.Select All"), Box::new(input::SelectAll));
 
-                let new_menu = if let Some(extension) = &extension {
-                    extension(new_menu, window, cx)
-                } else {
-                    new_menu
-                };
-                menu.menu_items = new_menu.menu_items;
-                menu.action_context = Some(action_context);
+                    let new_menu = if let Some(extension) = &extension {
+                        extension(new_menu, window, cx)
+                    } else {
+                        new_menu
+                    };
+                    menu.menu_items = new_menu.menu_items;
+                    menu.action_context = Some(action_context);
+                    cx.notify();
+                });
+                this.open = true;
+
                 cx.notify();
             });
-            this.open = true;
-
-            cx.notify();
         });
     }
 }
