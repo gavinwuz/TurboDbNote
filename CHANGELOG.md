@@ -4,6 +4,8 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+## [0.1.19] - 2026-12-07
+
 - Improve tool layouts and tab navigation. Add side-by-side and inline text comparison, simultaneous hash results, JSON formatting options, and a collapsible JSON preview with node copying and text selection.
 - Add Pomelo Cron syntax, example expressions and field presets. Show the source image alongside QR decoding results.
 - Decode supported WeChat Mini Program codes locally and show their raw payload. Accept Windows clipboard images directly and improve recognition of scaled screenshots and screenshots with extra margins. Douyin round codes are identified by their visual pattern.
