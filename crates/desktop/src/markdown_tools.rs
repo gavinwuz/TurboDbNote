@@ -316,7 +316,7 @@ fn excel_markdown(text: &str, heading: &str) -> Option<String> {
     Some(out)
 }
 #[cfg(windows)]
-fn clipboard_image_files() -> Vec<std::path::PathBuf> {
+pub(crate) fn clipboard_image_files() -> Vec<std::path::PathBuf> {
     use windows_sys::Win32::{
         System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
         UI::Shell::DragQueryFileW,
@@ -349,7 +349,7 @@ fn clipboard_image_files() -> Vec<std::path::PathBuf> {
     }
 }
 #[cfg(not(windows))]
-fn clipboard_image_files() -> Vec<std::path::PathBuf> {
+pub(crate) fn clipboard_image_files() -> Vec<std::path::PathBuf> {
     vec![]
 }
 #[cfg(windows)]
@@ -391,6 +391,7 @@ pub(crate) fn clipboard_screenshot() -> Result<Option<Vec<u8>>, String> {
         let _close = Close;
         let png_name = "PNG\0".encode_utf16().collect::<Vec<_>>();
         let png = RegisterClipboardFormatW(png_name.as_ptr());
+        let mut invalid_dib = None;
         for format in [png, 17, 8] {
             if IsClipboardFormatAvailable(format) == 0 {
                 continue;
@@ -412,7 +413,10 @@ pub(crate) fn clipboard_screenshot() -> Result<Option<Vec<u8>>, String> {
             if format == png {
                 return Ok(Some(bytes));
             }
-            return turbodbn_services::note_images::dib_to_bmp(&bytes).map(Some);
+            match turbodbn_services::note_images::dib_to_bmp(&bytes) {
+                Ok(bmp) => return Ok(Some(bmp)),
+                Err(error) => invalid_dib = Some(error),
+            }
         }
         if IsClipboardFormatAvailable(2) != 0 {
             let handle = GetClipboardData(2);
@@ -465,7 +469,7 @@ pub(crate) fn clipboard_screenshot() -> Result<Option<Vec<u8>>, String> {
             dib.extend(pixels);
             return turbodbn_services::note_images::dib_to_bmp(&dib).map(Some);
         }
-        Ok(None)
+        invalid_dib.map_or(Ok(None), Err)
     }
 }
 #[cfg(not(windows))]

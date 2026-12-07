@@ -145,9 +145,7 @@ impl Workspace {
         let old_count = self.center_groups.len();
         match event {
             LayoutAction::Tool(index) => {
-                if !self.tools_navigation {
-                    self.navigate_tools(window, cx);
-                }
+                self.show_navigation(NavigationSection::Tools, false, window, cx);
                 let panel = self
                     .panels
                     .iter()
@@ -175,6 +173,7 @@ impl Workspace {
             }
             LayoutAction::Activate(name) => {
                 self.activate_center(&name, cx);
+                self.sync_tab_navigation(&name, window, cx);
                 return;
             }
             LayoutAction::SelectGrouped(name) => {

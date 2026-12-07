@@ -27,6 +27,13 @@ const REGIONS: [DockPlacement; 3] = [
     DockPlacement::Right,
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavigationSection {
+    Notes,
+    Databases,
+    Tools,
+}
+
 pub struct Workspace {
     detached: std::collections::HashMap<String, AnyWindowHandle>,
     permission_panels: std::collections::HashMap<String, Entity<crate::database::Privileges>>,
@@ -92,8 +99,7 @@ pub struct Workspace {
     database_open: bool,
     _database_subscription: Subscription,
     _database_observe: Subscription,
-    connections: bool,
-    tools_navigation: bool,
+    navigation_section: NavigationSection,
     tools_directory: Entity<crate::utilities::ToolDirectory>,
     focus_snapshot: Option<([bool; 3], Option<FocusHandle>)>,
     _dock_subscription: Subscription,
@@ -632,7 +638,12 @@ impl Workspace {
             |this, _, event: &crate::tabs::LayoutAction, window, cx| {
                 let event = event.clone();
                 match event {
-                    crate::tabs::LayoutAction::Activate(name) => this.activate_center(&name, cx),
+                    crate::tabs::LayoutAction::Activate(name) => {
+                        this.activate_center(&name, cx);
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.sync_tab_navigation(&name, window, cx);
+                        });
+                    }
                     event => cx.defer_in(window, move |this, window, cx| {
                         this.change_center(event, window, cx)
                     }),
@@ -816,8 +827,7 @@ impl Workspace {
             _settings_subscription: settings_subscription,
             _status_observe: status_observe,
             navigation,
-            connections: false,
-            tools_navigation: false,
+            navigation_section: NavigationSection::Notes,
             tools_directory,
             focus_snapshot: None,
             _dock_subscription: subscription,
@@ -1706,45 +1716,70 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn navigate_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_tab_navigation(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let section = if name == "utilities" {
+            NavigationSection::Tools
+        } else if name == "notebook"
+            || self.note_panels.contains_key(name)
+            || self.note_views.contains_key(name)
+        {
+            NavigationSection::Notes
+        } else if name == "database-manager"
+            || self.table_panels.contains_key(name)
+            || self.permission_panels.contains_key(name)
+        {
+            NavigationSection::Databases
+        } else {
+            return;
+        };
+        self.show_navigation(section, false, window, cx);
+    }
+
+    fn show_navigation(
+        &mut self,
+        section: NavigationSection,
+        toggle_current: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same = self.navigation_section == section;
+        if same && self.visibility(cx)[0] && !toggle_current {
+            return;
+        }
         self.leave_focus(window, cx);
         let open = self.visibility(cx)[0];
-        let same = self.tools_navigation;
-        self.tools_navigation = true;
-        self.navigation.update(cx, |panel, cx| {
-            panel.show_tools(self.tools_directory.clone(), cx)
-        });
-        if !open || same {
+        if !same {
+            self.navigation_section = section;
+            self.navigation.update(cx, |panel, cx| match section {
+                NavigationSection::Tools => panel.show_tools(self.tools_directory.clone(), cx),
+                NavigationSection::Databases => panel.show_databases(self.database.clone(), cx),
+                NavigationSection::Notes => panel.show_notes(self.notes.clone(), cx),
+            });
+        }
+        if !open || (same && toggle_current) {
             self.dock.update(cx, |dock, cx| {
                 dock.toggle_dock(DockPlacement::Left, window, cx)
             });
         }
         cx.notify();
     }
-    fn navigate(&mut self, connections: bool, window: &mut Window, cx: &mut Context<Self>) {
-        turbodbn_diagnostics::track(if connections {
-            turbodbn_diagnostics::Event::ConnectionsOpened
-        } else {
-            turbodbn_diagnostics::Event::ProjectsOpened
-        });
-        self.leave_focus(window, cx);
-        let open = self.visibility(cx)[0];
-        let same = !self.tools_navigation && self.connections == connections;
-        self.tools_navigation = false;
-        self.connections = connections;
-        self.navigation.update(cx, |panel, cx| {
-            if connections {
-                panel.show_databases(self.database.clone(), cx);
-            } else {
-                panel.show_notes(self.notes.clone(), cx);
+
+    fn navigate(
+        &mut self,
+        section: NavigationSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match section {
+            NavigationSection::Databases => {
+                turbodbn_diagnostics::track(turbodbn_diagnostics::Event::ConnectionsOpened);
             }
-        });
-        if !open || same {
-            self.dock.update(cx, |dock, cx| {
-                dock.toggle_dock(DockPlacement::Left, window, cx)
-            });
+            NavigationSection::Notes => {
+                turbodbn_diagnostics::track(turbodbn_diagnostics::Event::ProjectsOpened);
+            }
+            NavigationSection::Tools => {}
         }
-        cx.notify();
+        self.show_navigation(section, true, window, cx);
     }
 
     fn help(window: &mut Window, cx: &mut App) {
@@ -1791,13 +1826,17 @@ impl Render for Workspace {
                     "database.navigation.title",
                     cx,
                 )
-                .selected(left && !self.tools_navigation && self.connections)
-                .on_click(cx.listener(|this, _, window, cx| this.navigate(true, window, cx))),
+                .selected(left && self.navigation_section == NavigationSection::Databases)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.navigate(NavigationSection::Databases, window, cx)
+                })),
             )
             .child(
                 icon_button("project", IconName::BookOpen, "notes.title", cx)
-                    .selected(left && !self.tools_navigation && !self.connections)
-                    .on_click(cx.listener(|this, _, window, cx| this.navigate(false, window, cx))),
+                    .selected(left && self.navigation_section == NavigationSection::Notes)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.navigate(NavigationSection::Notes, window, cx)
+                    })),
             )
             .child(
                 icon_button(
@@ -1806,8 +1845,10 @@ impl Render for Workspace {
                     "tools.title",
                     cx,
                 )
-                .selected(left && self.tools_navigation)
-                .on_click(cx.listener(|this, _, window, cx| this.navigate_tools(window, cx))),
+                .selected(left && self.navigation_section == NavigationSection::Tools)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.navigate(NavigationSection::Tools, window, cx)
+                })),
             )
             .child(div().flex_1())
             .child(

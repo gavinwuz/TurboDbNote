@@ -17,7 +17,18 @@ pub const KINDS: [&str; 8] = [
     "image",
     "qr",
 ];
+mod circular_code;
+mod wechat_code;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QrFormat {
+    Standard,
+    WeChat,
+    Douyin,
+}
+
 pub struct Output {
+    pub qr_format: Option<QrFormat>,
     pub text: String,
     pub image: Option<Vec<u8>>,
 }
@@ -114,7 +125,11 @@ pub fn diff_lines(left: &str, right: &str) -> Result<Vec<DiffLine>, String> {
     Ok(lines)
 }
 fn output(text: String) -> Output {
-    Output { text, image: None }
+    Output {
+        text,
+        image: None,
+        qr_format: None,
+    }
 }
 fn fail() -> String {
     "tools.invalid".into()
@@ -385,7 +400,7 @@ pub fn run(
                 .collect::<Vec<_>>();
             let expected = match option {
                 "5" => 5,
-                "6" => 6,
+                "6" | "pomelo" => 6,
                 "7" => 7,
                 _ => return Err(fail()),
             };
@@ -395,7 +410,23 @@ pub fn run(
             let unix = option == "5";
             if unix {
                 fields.insert(0, "0".into());
-                fields[5] = unix_weekdays(&fields[5])?;
+            }
+            if option == "pomelo"
+                && fields.iter().any(|field| {
+                    field != "*"
+                        && field.split(',').any(|part| {
+                            !part.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                                || !part.bytes().all(|byte| {
+                                    byte.is_ascii_digit() || matches!(byte, b'-' | b'/')
+                                })
+                                || (part.contains('-') && part.contains('/'))
+                        })
+                })
+            {
+                return Err(fail());
+            }
+            if unix || option == "pomelo" {
+                fields[5] = unix_weekdays(&fields[5], if unix { 7 } else { 6 })?;
             }
             let mut expressions = vec![fields.join(" ")];
             if unix && fields[3] != "*" && fields[5] != "*" {
@@ -445,27 +476,16 @@ pub fn run(
             image_output(&bytes)
         }
         "qr" => {
-            if option == "decode" {
+            if option != "generate" {
+                let invalid_image = || "tools.qr_image_invalid".to_owned();
+                let data = input
+                    .trim()
+                    .split_once(',')
+                    .map_or(input.trim(), |(_, data)| data);
                 let bytes = STANDARD
-                    .decode(
-                        input
-                            .trim()
-                            .split_once(',')
-                            .map_or(input.trim(), |(_, s)| s),
-                    )
-                    .map_err(|_| fail())?;
-                let image = bounded_image(&bytes)?.to_luma8();
-                let mut prepared = rqrr::PreparedImage::prepare(image);
-                let text = prepared
-                    .detect_grids()
-                    .into_iter()
-                    .filter_map(|g| g.decode().ok().map(|(_, s)| s))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if text.is_empty() {
-                    return Err(fail());
-                }
-                return Ok(output(text));
+                    .decode(data.split_whitespace().collect::<String>())
+                    .map_err(|_| invalid_image())?;
+                return decode_qr_image(&bytes, option);
             }
             let code = qrcode::QrCode::new(input.as_bytes()).map_err(|_| fail())?;
             let image = code
@@ -479,12 +499,13 @@ pub fn run(
             Ok(Output {
                 text: input.into(),
                 image: Some(bytes.into_inner()),
+                qr_format: Some(QrFormat::Standard),
             })
         }
         _ => Err(fail()),
     }
 }
-fn unix_weekdays(field: &str) -> Result<String, String> {
+fn unix_weekdays(field: &str, max: u8) -> Result<String, String> {
     if field == "*" || field.chars().any(|c| c.is_ascii_alphabetic()) {
         return Ok(field.into());
     }
@@ -506,9 +527,16 @@ fn unix_weekdays(field: &str) -> Result<String, String> {
             )
         } else {
             let d = base.parse::<u8>().map_err(|_| fail())?;
-            (d, d)
+            (
+                d,
+                if max == 6 && part.contains('/') {
+                    max
+                } else {
+                    d
+                },
+            )
         };
-        if start > end || end > 7 {
+        if start > end || end > max {
             return Err(fail());
         }
         for day in (start..=end).step_by(step as usize) {
@@ -532,15 +560,54 @@ fn bounded_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     reader.limits(limits);
     reader.decode().map_err(|_| fail())
 }
-pub fn image_output(bytes: &[u8]) -> Result<Output, String> {
-    let image = bounded_image(bytes)?;
+fn encode_png(image: &image::DynamicImage) -> Result<Vec<u8>, String> {
     let mut png = Cursor::new(Vec::new());
     image
         .write_to(&mut png, image::ImageFormat::Png)
         .map_err(|_| fail())?;
+    Ok(png.into_inner())
+}
+
+pub fn decode_qr_image(bytes: &[u8], option: &str) -> Result<Output, String> {
+    let image = bounded_image(bytes).map_err(|_| "tools.qr_image_invalid".to_owned())?;
+    let mut text = String::new();
+    if matches!(option, "decode" | "qr-standard") {
+        let mut prepared = rqrr::PreparedImage::prepare(image.to_luma8());
+        text = prepared
+            .detect_grids()
+            .into_iter()
+            .filter_map(|grid| grid.decode().ok().map(|(_, value)| value))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let format = if !text.is_empty() {
+        Some(QrFormat::Standard)
+    } else if option == "qr-standard" {
+        None
+    } else {
+        let wanted = match option {
+            "qr-wechat" => Some(QrFormat::WeChat),
+            "qr-douyin" => Some(QrFormat::Douyin),
+            _ => None,
+        };
+        circular_code::detect(&image, wanted).map(|(format, payload)| {
+            text = payload.unwrap_or_default();
+            format
+        })
+    };
+    Ok(Output {
+        text,
+        image: Some(encode_png(&image)?),
+        qr_format: format,
+    })
+}
+
+pub fn image_output(bytes: &[u8]) -> Result<Output, String> {
+    let image = bounded_image(bytes)?;
     Ok(Output {
         text: format!("{} × {}", image.width(), image.height()),
-        image: Some(png.into_inner()),
+        image: Some(encode_png(&image)?),
+        qr_format: None,
     })
 }
 pub fn html_table(html: &str) -> Option<(String, bool)> {
@@ -713,10 +780,26 @@ mod tests {
     }
     #[test]
     fn unix_weekday_numbering_is_explicit() {
-        assert_eq!(unix_weekdays("0,7").unwrap(), "1");
-        assert_eq!(unix_weekdays("1-5").unwrap(), "2,3,4,5,6");
-        assert_eq!(unix_weekdays("*/2").unwrap(), "1,3,5,7");
-        assert!(unix_weekdays("8").is_err());
+        assert_eq!(unix_weekdays("0,7", 7).unwrap(), "1");
+        assert_eq!(unix_weekdays("1-5", 7).unwrap(), "2,3,4,5,6");
+        assert_eq!(unix_weekdays("*/2", 7).unwrap(), "1,3,5,7");
+        assert!(unix_weekdays("8", 7).is_err());
+    }
+    #[test]
+    fn pomelo_uses_numeric_weekdays_and_explicit_step_origins() {
+        use chrono::Datelike;
+
+        let result = run("cron", "0 0/5 10 * * 0", "UTC", "pomelo", "").unwrap();
+        assert_eq!(result.text.lines().count(), 10);
+        assert!(result.text.lines().all(|line| {
+            chrono::DateTime::parse_from_rfc3339(line)
+                .unwrap()
+                .weekday()
+                == chrono::Weekday::Sun
+        }));
+        assert_eq!(unix_weekdays("1/2", 6).unwrap(), "2,4,6");
+        assert!(run("cron", "0 0 10 * * 7", "UTC", "pomelo", "").is_err());
+        assert!(run("cron", "0 */5 10 * * 0", "UTC", "pomelo", "").is_err());
     }
     #[test]
     fn inline_diff_keeps_unicode_offsets_and_aligned_lines() {
@@ -756,17 +839,38 @@ mod tests {
     #[test]
     fn qr_roundtrip() {
         let generated = run("qr", "local fixture", "", "generate", "").unwrap();
-        assert_eq!(
-            run(
-                "qr",
-                &STANDARD.encode(generated.image.unwrap()),
-                "",
-                "decode",
-                ""
-            )
-            .unwrap()
-            .text,
-            "local fixture"
-        );
+        let image = generated.image.unwrap();
+        let decoded = run("qr", &STANDARD.encode(&image), "", "decode", "").unwrap();
+        assert_eq!(decoded.image.as_deref(), Some(image.as_slice()));
+        assert_eq!(decoded.text, "local fixture");
+        assert_eq!(decoded.qr_format, Some(QrFormat::Standard));
+        let wechat_only = run("qr", &STANDARD.encode(&image), "", "qr-wechat", "").unwrap();
+        assert!(wechat_only.text.is_empty());
+        assert!(wechat_only.qr_format.is_none());
+        assert!(wechat_only.image.is_some());
+    }
+
+    #[test]
+    fn qr_decodes_a_clipboard_bitmap_larger_than_the_text_limit() {
+        let generated = run("qr", "clipboard fixture", "", "generate", "").unwrap();
+        let qr = bounded_image(&generated.image.unwrap()).unwrap();
+        let qr = qr
+            .resize_exact(640, 640, image::imageops::FilterType::Nearest)
+            .to_luma8();
+        let mut dib = vec![0u8; 40];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&640i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-640i32).to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+        for pixel in qr.pixels() {
+            dib.extend_from_slice(&[pixel[0]; 3]);
+        }
+        let bitmap = crate::note_images::dib_to_bmp(&dib).unwrap();
+        assert!(bitmap.len() > LIMIT);
+        let decoded = decode_qr_image(&bitmap, "decode").unwrap();
+        assert_eq!(decoded.text, "clipboard fixture");
+        assert_eq!(decoded.qr_format, Some(QrFormat::Standard));
+        assert!(decoded.image.is_some());
     }
 }

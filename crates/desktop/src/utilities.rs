@@ -2,7 +2,7 @@ use crate::locale::t;
 use gpui::{prelude::*, *};
 use gpui_component::IconName;
 use gpui_component::{
-    ActiveTheme, Disableable, Selectable, Sizable, StyledExt,
+    ActiveTheme, Disableable, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     dock::{Panel, PanelEvent},
     input::{Input, InputEvent, InputState},
@@ -141,6 +141,7 @@ pub struct Tools {
     json_list: ListState,
     json_rows: Vec<usize>,
     json_folded: HashSet<usize>,
+    json_selection: Option<((usize, usize), (usize, usize))>,
     json_indent: &'static str,
     json_sorted: bool,
     json_output_visible: bool,
@@ -156,6 +157,8 @@ pub struct Tools {
     utc: bool,
     image: Option<Arc<Image>>,
     image_bytes: Option<Vec<u8>>,
+    pasted_image: Option<Arc<Vec<u8>>>,
+    qr_format: Option<engine::QrFormat>,
     status: SharedString,
     _subs: Vec<Subscription>,
     scroll: ScrollHandle,
@@ -177,7 +180,15 @@ impl Tools {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "tools.search")));
         let json_input = cx.new(|cx| InputState::new(window, cx).code_editor("json"));
         let mut subs = Vec::new();
-        for field in [&input, &right, &key, &json_input] {
+        subs.push(cx.subscribe(&input, |this, field, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                if !field.read(cx).value().is_empty() {
+                    this.pasted_image = None;
+                }
+                this.schedule(cx);
+            }
+        }));
+        for field in [&right, &key, &json_input] {
             subs.push(cx.subscribe(field, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.schedule(cx);
@@ -239,6 +250,7 @@ impl Tools {
             json_list: ListState::new(0, ListAlignment::Top, px(200.)),
             json_rows: Vec::new(),
             json_folded: HashSet::new(),
+            json_selection: None,
             json_indent: "    ",
             json_sorted: false,
             json_output_visible: true,
@@ -254,13 +266,19 @@ impl Tools {
             utc: false,
             image: None,
             image_bytes: None,
+            pasted_image: None,
+            qr_format: None,
             status: "".into(),
             _subs: subs,
             scroll: ScrollHandle::new(),
         }
     }
     pub fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.kind = index.min(8);
+        let kind = index.min(8);
+        if self.kind != kind {
+            self.pasted_image = None;
+        }
+        self.kind = kind;
         if self.kind == 3 && !self.key_loaded {
             self.key_loaded = true;
             let owner = cx.entity().downgrade();
@@ -274,7 +292,7 @@ impl Tools {
         self.option = match self.kind {
             2 => "auto",
             5 => "5",
-            7 => "generate",
+            7 => "decode",
             _ => "",
         }
         .into();
@@ -322,6 +340,7 @@ impl Tools {
         };
         let key = self.key.read(cx).value().to_string();
         let option = self.option.clone();
+        let pasted_image = self.pasted_image.clone();
         self.busy = true;
         let handle = self.window;
         self.task = Some(cx.spawn(async move |owner, cx| {
@@ -331,6 +350,20 @@ impl Tools {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some(bytes) = pasted_image {
+                        let result = if kind == "qr" && option != "generate" {
+                            engine::decode_qr_image(&bytes, &option)
+                        } else if kind == "image" {
+                            engine::image_output(&bytes)
+                        } else {
+                            Ok(engine::Output {
+                                text: String::new(),
+                                image: None,
+                                qr_format: None,
+                            })
+                        };
+                        return result.map(|output| (output, vec![], vec![], None));
+                    }
                     if input.trim().is_empty()
                         && matches!(kind, "jwt" | "json" | "cron" | "image" | "qr")
                     {
@@ -338,6 +371,7 @@ impl Tools {
                             engine::Output {
                                 text: String::new(),
                                 image: None,
+                                qr_format: None,
                             },
                             vec![],
                             vec![],
@@ -349,7 +383,11 @@ impl Tools {
                     } else {
                         vec![]
                     };
-                    let output = |text| engine::Output { text, image: None };
+                    let output = |text| engine::Output {
+                        text,
+                        image: None,
+                        qr_format: None,
+                    };
                     match kind {
                         "hash" => engine::HASH_ALGORITHMS
                             .iter()
@@ -385,6 +423,7 @@ impl Tools {
                 this.busy = false;
                 this.image = None;
                 this.image_bytes = None;
+                this.qr_format = None;
                 let out = this.output.clone();
                 match result {
                     Ok((value, diff, hashes, json_preview)) => {
@@ -403,7 +442,22 @@ impl Tools {
                             this.diff = diff;
                             this.diff_copy.clone_from(&value.text);
                         }
-                        this.status = "".into();
+                        this.status = if kind == "qr"
+                            && value.text.is_empty()
+                            && value.image.is_some()
+                        {
+                            t(
+                                cx,
+                                match value.qr_format {
+                                    Some(engine::QrFormat::WeChat) => "tools.qr_wechat_detected",
+                                    Some(engine::QrFormat::Douyin) => "tools.qr_douyin_detected",
+                                    _ => "tools.qr_unrecognized",
+                                },
+                            )
+                        } else {
+                            "".into()
+                        };
+                        this.qr_format = value.qr_format;
                         this.image_bytes = value.image;
                         this.image = this
                             .image_bytes
@@ -482,7 +536,7 @@ impl Tools {
         if !matches!(self.kind, 6 | 7) {
             return;
         }
-        if self.kind == 7 {
+        if self.kind == 7 && self.option == "generate" {
             self.option = "decode".into();
         }
         let handle = window.window_handle();
@@ -512,68 +566,43 @@ impl Tools {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let image = crate::cell::markdown_tools::clipboard_screenshot()
-            .ok()
-            .flatten();
-        let clipboard = if image.is_none() {
-            cx.read_from_clipboard()
-        } else {
-            None
+        let (native, error) = match crate::cell::markdown_tools::clipboard_screenshot() {
+            Ok(image) => (image, None),
+            Err(error) => (None, Some(error)),
         };
-        let image = image.or_else(|| {
-            clipboard.as_ref().and_then(|c| {
-                c.entries().iter().find_map(|e| match e {
-                    ClipboardEntry::Image(image) => Some(image.bytes.to_vec()),
+        let clipboard = native.is_none().then(|| cx.read_from_clipboard()).flatten();
+        let image = native.or_else(|| {
+            clipboard
+                .as_ref()?
+                .entries()
+                .iter()
+                .find_map(|entry| match entry {
+                    ClipboardEntry::Image(image) => Some(image.bytes.clone()),
                     _ => None,
                 })
-            })
         });
         if let Some(bytes) = image {
-            let kind = self.kind;
-            let before = self.input.read(cx).value();
-            self.sequence += 1;
-            let sequence = self.sequence;
-            self.task = None;
-            self.busy = true;
-            cx.spawn_in(window, async move |owner, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let image = engine::image_output(&bytes)?;
-                        let text = engine::base64_image(&image.image.unwrap_or_default());
-                        if text.len() > engine::LIMIT {
-                            return Err("tools.limit".to_string());
-                        }
-                        Ok(text)
-                    })
-                    .await;
-                let _ = owner.update_in(cx, |this, window, cx| {
-                    if this.sequence != sequence
-                        || this.kind != kind
-                        || this.input.read(cx).value() != before
-                    {
-                        return;
-                    }
-                    this.busy = false;
-                    match result {
-                        Ok(text) => {
-                            if kind == 7 {
-                                this.option = "decode".into();
-                            }
-                            this.input
-                                .update(cx, |input, cx| input.set_value(text, window, cx));
-                        }
-                        Err(error) => this.status = crate::locale::message(cx, &error),
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
+            if self.kind == 7 && self.option == "generate" {
+                self.option = "decode".into();
+            }
+            self.input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.pasted_image = Some(Arc::new(bytes));
+            self.schedule(cx);
             return true;
         }
-        if !images_only && let Some(text) = clipboard.and_then(|c| c.text()) {
+        if let [path] = crate::cell::markdown_tools::clipboard_image_files().as_slice() {
+            self.dropped_image(path.clone(), window, cx);
+            return true;
+        }
+        if !images_only && let Some(text) = clipboard.and_then(|item| item.text()) {
+            self.pasted_image = None;
             self.input
                 .update(cx, |input, cx| input.set_value(text, window, cx));
+            return true;
+        }
+        if let Some(error) = error {
+            crate::feedback::error(crate::locale::message(cx, &error), cx);
             return true;
         }
         false
@@ -718,9 +747,11 @@ impl Tools {
         field: &Entity<InputState>,
         side: usize,
         label: &'static str,
-        extra: Option<Button>,
+        extra: impl IntoIterator<Item = Button>,
         cx: &App,
     ) -> Div {
+        let mut extra = extra.into_iter().peekable();
+        let show_text_paste = side != 4 || extra.peek().is_none();
         let paste = field.clone();
         let copy = field.clone();
         let clear = field.clone();
@@ -746,21 +777,24 @@ impl Tools {
                             .flex_shrink_0()
                             .gap_1()
                             .children(extra)
-                            .child(
-                                Button::new(("diff-paste-input", side))
-                                    .small()
-                                    .ghost()
-                                    .label(t(cx, "tools.paste"))
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(text) =
-                                            cx.read_from_clipboard().and_then(|item| item.text())
-                                        {
-                                            paste.update(cx, |input, cx| {
-                                                input.set_value(text, window, cx)
-                                            });
-                                        }
-                                    }),
-                            )
+                            .when(show_text_paste, |actions| {
+                                actions.child(
+                                    Button::new(("diff-paste-input", side))
+                                        .small()
+                                        .ghost()
+                                        .label(t(cx, "tools.paste"))
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(text) = cx
+                                                .read_from_clipboard()
+                                                .and_then(|item| item.text())
+                                            {
+                                                paste.update(cx, |input, cx| {
+                                                    input.set_value(text, window, cx)
+                                                });
+                                            }
+                                        }),
+                                )
+                            })
                             .child(
                                 Button::new(("diff-copy-input", side))
                                     .small()
@@ -1173,6 +1207,7 @@ impl Tools {
     fn set_json_result(&mut self, text: String, preview: JsonPreview) {
         if self.json_output != text {
             self.json_folded.clear();
+            self.json_selection = None;
             self.json_rows = (0..preview.lines.len()).collect();
             self.json_list.reset(self.json_rows.len());
         }
@@ -1187,6 +1222,7 @@ impl Tools {
         let Some(end) = self.json_preview.lines[index].end else {
             return;
         };
+        self.json_selection = None;
         let start = row + 1;
         if self.json_folded.remove(&index) {
             let mut children = Vec::new();
@@ -1209,7 +1245,88 @@ impl Tools {
         cx.notify();
     }
 
-    fn render_json_line(&self, row: usize, cx: &Context<Self>) -> Div {
+    fn json_node(&self, index: usize) -> Option<(Option<String>, String)> {
+        let line = self.json_preview.lines.get(index)?;
+        let text = line.text.trim_start();
+        if text.starts_with(['}', ']']) {
+            return None;
+        }
+        let mut key = None;
+        let mut value = text;
+        if text.starts_with('"') {
+            let mut tokens = serde_json::Deserializer::from_str(text).into_iter::<String>();
+            if tokens.next()?.is_err() {
+                return None;
+            }
+            let end = tokens.byte_offset();
+            if let Some(tail) = text[end..].trim_start().strip_prefix(':') {
+                key = Some(text[..end].to_owned());
+                value = tail.trim_start();
+            }
+        }
+        let indent = line.text.len() - text.len();
+        let mut value = value.trim_end_matches(',').to_owned();
+        if let Some(end) = line.end {
+            for child in &self.json_preview.lines[index + 1..=end] {
+                value.push('\n');
+                value.push_str(child.text.get(indent..).unwrap_or(&child.text));
+            }
+            if value.ends_with(',') {
+                value.pop();
+            }
+        }
+        Some((key, value))
+    }
+
+    fn json_line_text(&self, index: usize) -> String {
+        let line = &self.json_preview.lines[index];
+        let tabs = line.text.bytes().take_while(|&byte| byte == b'\t').count();
+        let mut text = format!("{}{}", "    ".repeat(tabs), &line.text[tabs..]);
+        if let Some(end) = line.end.filter(|_| self.json_folded.contains(&index)) {
+            text.push_str(" … ");
+            text.push_str(self.json_preview.lines[end].text.trim_start());
+        }
+        text
+    }
+
+    fn json_selection_on_line(&self, index: usize, len: usize) -> Range<usize> {
+        let Some((a, b)) = self.json_selection else {
+            return 0..0;
+        };
+        let (start, end) = (a.min(b), a.max(b));
+        if index < start.0 || index > end.0 {
+            return 0..0;
+        }
+        let from = if index == start.0 {
+            start.1.min(len)
+        } else {
+            0
+        };
+        let to = if index == end.0 { end.1.min(len) } else { len };
+        from..to
+    }
+
+    fn json_selected_text(&self) -> Option<String> {
+        let (a, b) = self.json_selection?;
+        if a == b {
+            return None;
+        }
+        let (start, end) = (a.min(b), a.max(b));
+        let from = self.json_rows.partition_point(|index| *index < start.0);
+        let to = self.json_rows.partition_point(|index| *index <= end.0);
+        Some(
+            self.json_rows[from..to]
+                .iter()
+                .map(|&index| {
+                    let text = self.json_line_text(index);
+                    text[self.json_selection_on_line(index, text.len())].to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    fn render_json_line(&self, row: usize, cx: &Context<Self>) -> impl IntoElement {
         let index = self.json_rows[row];
         let line = &self.json_preview.lines[index];
         let folded = self.json_folded.contains(&index);
@@ -1229,15 +1346,8 @@ impl Tools {
                 )
             });
         let tabs = line.text.bytes().take_while(|&byte| byte == b'\t').count();
-        let indent = format!("{}{}", "    ".repeat(tabs), &line.text[tabs..]);
-        let content = if let Some(end) = line.end.filter(|_| folded) {
-            format!(
-                "{indent} … {}",
-                self.json_preview.lines[end].text.trim_start()
-            )
-        } else {
-            indent
-        };
+        let content = self.json_line_text(index);
+        let len = content.len();
         // Tab expansion changes byte offsets for the syntax highlight ranges.
         let added_indent = tabs * 3;
         let indent_bytes = line.text.len() - line.text.trim_start().len();
@@ -1249,26 +1359,40 @@ impl Tools {
                 )
             })
         });
-        div()
-            .h_flex()
-            .items_start()
-            .min_h(px(22.))
-            .font_family(cx.theme().mono_font_family.clone())
-            .child(
-                div()
-                    .w(px(48.))
-                    .flex_shrink_0()
-                    .pr_1()
-                    .text_right()
-                    .text_color(cx.theme().muted_foreground)
-                    .child((index + 1).to_string()),
-            )
-            .child(
-                div()
-                    .w(px(22.))
-                    .h(px(22.))
-                    .flex_shrink_0()
-                    .when(line.end.is_some(), |gutter| {
+        let selection = self.json_selection_on_line(index, len);
+        let content: SharedString = content.into();
+        let click_text = content.clone();
+        let text = StyledText::new(content).with_highlights(combine_highlights(
+            styles,
+            [(
+                selection,
+                HighlightStyle {
+                    background_color: Some(cx.theme().selection),
+                    ..Default::default()
+                },
+            )],
+        ));
+        let layout = text.layout().clone();
+        let drag_layout = layout.clone();
+        let owner = cx.entity().downgrade();
+        let row =
+            div()
+                .h_flex()
+                .items_start()
+                .min_h(px(22.))
+                .font_family(cx.theme().mono_font_family.clone())
+                .child(
+                    div()
+                        .w(px(48.))
+                        .flex_shrink_0()
+                        .pr_1()
+                        .text_right()
+                        .text_color(cx.theme().muted_foreground)
+                        .child((index + 1).to_string()),
+                )
+                .child(div().w(px(22.)).h(px(22.)).flex_shrink_0().when(
+                    line.end.is_some(),
+                    |gutter| {
                         gutter.child(
                             Button::new(("json-fold", index))
                                 .xsmall()
@@ -1290,15 +1414,85 @@ impl Tools {
                                     this.toggle_json_node(index, cx)
                                 })),
                         )
-                    }),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .pr_2()
-                    .child(StyledText::new(content).with_highlights(styles)),
-            )
+                    },
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .pr_2()
+                        .id(("json-select-row", index))
+                        .cursor(CursorStyle::IBeam)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                let byte = layout
+                                    .index_for_position(event.position)
+                                    .unwrap_or_else(|byte| byte)
+                                    .min(len);
+                                let point = (index, byte);
+                                this.focus.focus(window);
+                                this.json_selection = Some(if event.click_count == 2 {
+                                    let span = json_double_click_range(&click_text, byte);
+                                    ((index, span.start), (index, span.end))
+                                } else {
+                                    (point, point)
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                return;
+                            }
+                            if let Some((anchor, previous)) = this.json_selection {
+                                let byte = drag_layout
+                                    .index_for_position(event.position)
+                                    .unwrap_or_else(|byte| byte)
+                                    .min(len);
+                                let point = (index, byte);
+                                if point != previous {
+                                    this.json_selection = Some((anchor, point));
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .child(text),
+                );
+        crate::context_menu::scoped(("json-row", index), row, move |mut menu, _, cx| {
+            let Some(owner) = owner.upgrade() else {
+                return menu;
+            };
+            let tools = owner.read(cx);
+            if let Some(selected) = tools.json_selected_text() {
+                menu = menu.item(
+                    PopupMenuItem::new(t(cx, "tools.json_copy_selection"))
+                        .on_click(move |_, _, cx| copy_tool_text(selected.clone(), cx)),
+                );
+            }
+            if let Some((key, value)) = tools.json_node(index) {
+                let is_container = value.starts_with(['{', '[']);
+                if let Some(key) = key {
+                    let node = format!("{{\n  {key}: {}\n}}", value.replace('\n', "\n  "));
+                    menu = menu.item(
+                        PopupMenuItem::new(t(cx, "tools.json_copy_member"))
+                            .on_click(move |_, _, cx| copy_tool_text(node.clone(), cx)),
+                    );
+                } else if is_container {
+                    let node = value.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t(cx, "tools.json_copy_member"))
+                            .on_click(move |_, _, cx| copy_tool_text(node.clone(), cx)),
+                    );
+                }
+                let value = serde_json::from_str::<String>(&value).unwrap_or(value);
+                menu = menu.item(
+                    PopupMenuItem::new(t(cx, "tools.json_copy_value"))
+                        .on_click(move |_, _, cx| copy_tool_text(value.clone(), cx)),
+                );
+            }
+            menu
+        })
     }
 
     fn render_json(&self, cx: &mut Context<Self>) -> Div {
@@ -1367,27 +1561,52 @@ impl Tools {
                             .child(t(cx, "tools.result")),
                     )
                     .child(
-                        div().h_flex().gap_1().child(toggle()).child(
-                            Button::new("json-copy-output")
-                                .small()
-                                .ghost()
-                                .icon(IconName::Copy)
-                                .tooltip(t(cx, "tools.copy"))
-                                .disabled(
-                                    self.busy
-                                        || !self.status.is_empty()
-                                        || self.json_output.is_empty(),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    copy_tool_text(this.json_output.clone(), cx);
-                                })),
-                        ),
+                        div()
+                            .h_flex()
+                            .gap_1()
+                            .child(toggle())
+                            .child(
+                                Button::new("json-select-output")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::File)
+                                    .tooltip(t(cx, "tools.json_select_output"))
+                                    .disabled(self.busy || self.json_output.is_empty())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        show_json_selection(this.json_output.clone(), window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("json-copy-output")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::Copy)
+                                    .tooltip(t(cx, "tools.copy"))
+                                    .disabled(
+                                        self.busy
+                                            || !self.status.is_empty()
+                                            || self.json_output.is_empty(),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        copy_tool_text(this.json_output.clone(), cx);
+                                    })),
+                            ),
                     ),
             )
             .child(
                 div().flex_1().min_h_0().w_full().child(
                     div()
                         .size_full()
+                        .id("json-result-preview")
+                        .track_focus(&self.focus)
+                        .key_context("Input")
+                        .on_action(cx.listener(|this, _: &gpui_component::input::Copy, _, cx| {
+                            if let Some(text) = this.json_selected_text() {
+                                copy_tool_text(text, cx);
+                            } else {
+                                cx.propagate();
+                            }
+                        }))
                         .overflow_hidden()
                         .border_1()
                         .border_color(cx.theme().border)
@@ -1485,11 +1704,160 @@ impl Tools {
         })
     }
 
+    fn render_cron_shortcuts(&self, cx: &Context<Self>) -> Div {
+        let unix = self.option == "5";
+        let year = self.option == "7";
+        let pomelo = self.option == "pomelo";
+        let examples = [
+            (
+                "tools.cron_every_five",
+                if unix {
+                    "*/5 * * * *"
+                } else if pomelo {
+                    "0 0/5 * * * *"
+                } else if year {
+                    "0 */5 * * * * *"
+                } else {
+                    "0 */5 * * * *"
+                },
+            ),
+            (
+                "tools.cron_daily",
+                if unix {
+                    "30 10 * * *"
+                } else if year {
+                    "0 30 10 * * * *"
+                } else {
+                    "0 30 10 * * *"
+                },
+            ),
+            (
+                "tools.cron_weekdays",
+                if unix {
+                    "0 9 * * 1-5"
+                } else if pomelo {
+                    "0 0 9 * * 1-5"
+                } else if year {
+                    "0 0 9 * * MON-FRI *"
+                } else {
+                    "0 0 9 * * MON-FRI"
+                },
+            ),
+        ];
+        let fields: [(&str, &[&str]); 7] = [
+            (
+                "tools.cron_second",
+                if pomelo {
+                    &["*", "0", "0/10", "30"]
+                } else {
+                    &["*", "0", "*/10", "30"]
+                },
+            ),
+            (
+                "tools.cron_minute",
+                if pomelo {
+                    &["*", "0", "0/5", "0/15", "30"]
+                } else {
+                    &["*", "0", "*/5", "*/15", "30"]
+                },
+            ),
+            ("tools.cron_hour", &["*", "0", "9", "12", "18", "9-17"]),
+            ("tools.cron_day", &["*", "1", "15", "1,15"]),
+            ("tools.cron_month", &["*", "1", "1,7", "1-6"]),
+            (
+                "tools.cron_weekday",
+                if unix || pomelo {
+                    &["*", "0", "1-5", "0,6"]
+                } else {
+                    &["*", "SUN", "MON-FRI", "SAT,SUN"]
+                },
+            ),
+            ("tools.cron_year", &["*"]),
+        ];
+        let start = usize::from(unix);
+        let stop = if year { 7 } else { 6 };
+        let current = self.input.read(cx).value();
+        let values: Vec<_> = current.split_whitespace().collect();
+        div()
+            .v_flex()
+            .gap_2()
+            .when(pomelo, |group| group.child(t(cx, "tools.cron_pomelo_hint")))
+            .child(
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(
+                        examples
+                            .into_iter()
+                            .enumerate()
+                            .map(|(id, (label, expression))| {
+                                Button::new(("cron-example", id))
+                                    .small()
+                                    .outline()
+                                    .label(t(cx, label))
+                                    .tooltip(expression)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.input.update(cx, |input, cx| {
+                                            input.set_value(expression, window, cx)
+                                        });
+                                    }))
+                            }),
+                    ),
+            )
+            .child(
+                div().h_flex().flex_wrap().gap_2().children(
+                    fields[start..stop]
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (label, choices))| {
+                            let choices = *choices;
+                            let owner = cx.entity().downgrade();
+                            let count = stop - start;
+                            div().v_flex().gap_1().child(t(cx, label)).child(
+                                Button::new(("cron-field", index))
+                                    .small()
+                                    .label(values.get(index).copied().unwrap_or("*").to_owned())
+                                    .dropdown_menu(move |mut menu, _, _| {
+                                        for &value in choices {
+                                            let owner = owner.clone();
+                                            menu = menu.item(PopupMenuItem::new(value).on_click(
+                                                move |_, window, cx| {
+                                                    let _ = owner.update(cx, |this, cx| {
+                                                        let current = this.input.read(cx).value();
+                                                        let mut fields: Vec<_> =
+                                                            current.split_whitespace().collect();
+                                                        if fields.len() != count {
+                                                            fields = vec!["*"; count];
+                                                        }
+                                                        fields[index] = value;
+                                                        let expression = fields.join(" ");
+                                                        this.input.update(cx, |input, cx| {
+                                                            input.set_value(expression, window, cx)
+                                                        });
+                                                    });
+                                                },
+                                            ));
+                                        }
+                                        menu
+                                    }),
+                            )
+                        }),
+                ),
+            )
+    }
+
     fn render_content(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let options: Vec<&str> = match self.kind {
             2 => vec!["auto", "seconds", "milliseconds"],
-            5 => vec!["5", "6", "7"],
-            7 => vec!["generate", "decode"],
+            5 => vec!["5", "pomelo", "6", "7"],
+            7 => vec![
+                "generate",
+                "decode",
+                "qr-standard",
+                "qr-wechat",
+                "qr-douyin",
+            ],
             _ => vec![],
         };
         match self.kind {
@@ -1515,21 +1883,6 @@ impl Tools {
                 .flex_wrap()
                 .gap_2()
                 .child(
-                    Button::new("tool-paste")
-                        .icon(IconName::Copy)
-                        .label(t(
-                            cx,
-                            if self.kind == 7 {
-                                "tools.qr_paste"
-                            } else {
-                                "tools.paste"
-                            },
-                        ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.paste_clipboard(false, window, cx);
-                        })),
-                )
-                .child(
                     Button::new("tool-copy")
                         .icon(IconName::Copy)
                         .label(t(cx, "tools.copy"))
@@ -1554,6 +1907,11 @@ impl Tools {
                                                 if let Some(owner) = &owner {
                                                     owner.update(cx, |this, cx| {
                                                         this.option = value.clone();
+                                                        if this.kind == 7
+                                                            && this.option == "generate"
+                                                        {
+                                                            this.pasted_image = None;
+                                                        }
                                                         this.schedule(cx);
                                                     });
                                                 }
@@ -1589,7 +1947,7 @@ impl Tools {
                         Button::new("tool-image-file")
                             .label(t(cx, "tools.open_image"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if this.kind == 7 {
+                                if this.kind == 7 && this.option == "generate" {
                                     this.option = "decode".into();
                                 }
                                 this.import_image(window, cx);
@@ -1623,55 +1981,151 @@ impl Tools {
                     })),
             );
         }
-        let editors = div()
-            .v_flex()
-            .h(px(220.))
-            .min_h_0()
-            .child(t(cx, "tools.input"))
-            .child(crate::feedback::editable_multiline(&self.input, false, cx).size_full());
-        body = body
-            .child(editors)
-            .child(div().h(px(24.)).child(self.status.clone()))
-            .child(t(cx, "tools.result"));
-        if let Some(image) = &self.image {
-            body = body.child(
-                div()
-                    .h(px(320.))
-                    .child(img(image.clone()).max_w_full().max_h_full()),
-            );
+        if self.kind == 5 {
+            body = body.child(self.render_cron_shortcuts(cx));
         }
-        body.child(
-            div()
-                .flex_1()
-                .min_h(px(140.))
-                .child(crate::feedback::editable_multiline(&self.output, false, cx).size_full()),
-        )
-        .id("tool-scroll")
-        .track_scroll(&self.scroll)
-        .overflow_y_scroll()
-        .capture_action(
-            cx.listener(|this, _: &gpui_component::input::Paste, window, cx| {
-                if matches!(this.kind, 6 | 7)
-                    && this.input.read(cx).focus_handle(cx).is_focused(window)
-                    && this.paste_clipboard(true, window, cx)
-                {
-                    cx.stop_propagation();
+        let paste = matches!(self.kind, 6 | 7).then(|| {
+            Button::new("paste-tool-image")
+                .small()
+                .ghost()
+                .label(t(cx, "tools.qr_paste"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.paste_clipboard(false, window, cx);
+                }))
+        });
+        let clear_image = self.pasted_image.is_some().then(|| {
+            Button::new("clear-clipboard-image")
+                .small()
+                .ghost()
+                .icon(IconName::CircleX)
+                .tooltip(t(cx, "notes.clear_content"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pasted_image = None;
+                    this.schedule(cx);
+                }))
+        });
+        let input = div()
+            .h(px(if self.kind == 5 { 86. } else { 168. }))
+            .flex_shrink_0()
+            .child(Self::render_tool_editor(
+                &self.input,
+                4,
+                if self.pasted_image.is_some() {
+                    "tools.clipboard_image_loaded"
                 } else {
-                    cx.propagate();
+                    "tools.input"
+                },
+                paste.into_iter().chain(clear_image),
+                cx,
+            ));
+        let output = div()
+            .flex_1()
+            .min_w_0()
+            .h(px(240.))
+            .child(Input::new(&self.output).disabled(true).size_full());
+        let result = if let Some(image) = self.image.as_ref().filter(|_| !self.busy) {
+            div().h_flex().items_start().gap_2().child(output).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(240.))
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .child(
+                        img(image.clone())
+                            .max_w_full()
+                            .max_h_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            )
+        } else {
+            div().child(output)
+        };
+        body.child(input)
+            .children(self.tool_status(cx))
+            .child(t(
+                cx,
+                if self.kind == 7 && !self.busy {
+                    match self.qr_format {
+                        Some(engine::QrFormat::Standard) => "tools.qr_standard",
+                        Some(engine::QrFormat::WeChat) => "tools.qr_wechat_payload",
+                        _ => "tools.result",
+                    }
+                } else {
+                    "tools.result"
+                },
+            ))
+            .child(result)
+            .id("tool-scroll")
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .capture_action(
+                cx.listener(|this, _: &gpui_component::input::Paste, window, cx| {
+                    if matches!(this.kind, 6 | 7)
+                        && this.input.read(cx).focus_handle(cx).is_focused(window)
+                        && this.paste_clipboard(true, window, cx)
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if let [path] = paths.paths() {
+                    this.dropped_image(path.clone(), window, cx);
                 }
-            }),
-        )
-        .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-            if let [path] = paths.paths() {
-                this.dropped_image(path.clone(), window, cx);
-            }
-        }))
-        .into_any_element()
+            }))
+            .into_any_element()
     }
 }
 
 pub struct ToolHandle(pub Entity<Tools>);
 impl Global for ToolHandle {}
+
+fn json_double_click_range(text: &str, byte: usize) -> Range<usize> {
+    use gpui_component::{Rope, RopeExt as _};
+
+    let mut quote = None;
+    let mut escaped = false;
+    for (offset, ch) in text.char_indices() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                if (open..=offset).contains(&byte) {
+                    return open + 1..offset;
+                }
+                quote = None;
+            }
+        } else if ch == '"' {
+            quote = Some(offset);
+        }
+    }
+
+    Rope::from_str(text).word_range(byte).unwrap_or(byte..byte)
+}
+
+fn show_json_selection(value: String, window: &mut Window, cx: &mut App) {
+    let field = cx.new(|cx| InputState::new(window, cx).code_editor("json"));
+    field.update(cx, |state, cx| state.set_value(value, window, cx));
+    window.open_dialog(cx, move |dialog, _, cx| {
+        dialog
+            .title(t(cx, "tools.json_select_output"))
+            .w(px(760.))
+            .child(Input::new(&field).disabled(true).w_full().h(px(360.)))
+            .footer(|_, _, _, cx| {
+                vec![
+                    crate::feedback::actions()
+                        .child(crate::feedback::close_button(cx))
+                        .into_any_element(),
+                ]
+            })
+    });
+}
 
 fn tool_setting(label: SharedString, cx: &App) -> Div {
     div()
@@ -1700,8 +2154,12 @@ fn option_label(value: &str, cx: &App) -> SharedString {
         "pretty" => t(cx, "tools.pretty"),
         "compact" => t(cx, "tools.compact"),
         "generate" => t(cx, "tools.generate"),
-        "decode" => t(cx, "tools.decode"),
+        "decode" => t(cx, "tools.qr_auto"),
+        "qr-standard" => t(cx, "tools.qr_standard"),
+        "qr-wechat" => t(cx, "tools.qr_wechat"),
+        "qr-douyin" => t(cx, "tools.qr_douyin"),
         "5" => t(cx, "tools.cron5"),
+        "pomelo" => t(cx, "tools.cron_pomelo"),
         "6" => t(cx, "tools.cron6"),
         "7" => t(cx, "tools.cron7"),
         _ => value.to_string().into(),

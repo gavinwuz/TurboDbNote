@@ -4,6 +4,10 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+- Improve tool layouts and tab navigation. Add side-by-side and inline text comparison, simultaneous hash results, JSON formatting options, and a collapsible JSON preview with node copying and text selection.
+- Add Pomelo Cron syntax, example expressions and field presets. Show the source image alongside QR decoding results.
+- Decode supported WeChat Mini Program codes locally and show their raw payload. Accept Windows clipboard images directly and improve recognition of scaled screenshots and screenshots with extra margins. Douyin round codes are identified by their visual pattern.
+
 ## [0.1.18] - 2026-12-05
 
 - Verified locally with 534 passing workspace tests (one ignored), Clippy and isolated Windows tool interactions, including native bitmap clipboard QR decoding and two-way date/time conversion. HTTP checks use localhost protocol fixtures; business APIs, physical multi-monitor behavior and real-server database synchronization remain outside this validation.
