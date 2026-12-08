@@ -4,6 +4,10 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+- Add batch password and identifier generators. Both default to ten results. Passwords support character groups and special-character exclusions. UUIDs support both cases and formats with or without hyphens, and the generator also supports MongoDB ObjectIDs.
+- Add URL signing to the hash tool. Build rules by selecting parameters in order from the query and fragment, store the signing key with Windows DPAPI, and compare the digest with the URL's Sign value.
+- Give all twelve tools distinct icons. Include the text processing tools, hourly update checks, and Windows sign-in startup options prepared for the previous release candidate.
+
 ## [0.1.20] - 2026-12-08
 
 - Check for stable updates hourly while the application is running, including in the Windows notification area. Show update reminders in the lower-right corner or through Windows notifications. Limit automatic reminders to three per version, with at least 24 hours between reminders and options to snooze or skip.

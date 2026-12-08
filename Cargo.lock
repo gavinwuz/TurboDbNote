@@ -8092,6 +8092,7 @@ version = "0.1.20"
 dependencies = [
  "async-channel 2.5.0",
  "base64 0.22.1",
+ "bson",
  "chrono",
  "cron",
  "csv",
@@ -8107,6 +8108,7 @@ dependencies = [
  "libloading",
  "md-5 0.10.6",
  "qrcode",
+ "rand 0.9.5",
  "redis",
  "reqwest",
  "roxmltree",

@@ -1,5 +1,7 @@
 # Database icons
 
+The twelve `tool-*.svg` icons are original project vector assets under the repository license. They use theme-aware monochrome strokes and contain no fonts.
+
 The five `db-*.svg` brand marks are distributed by [Simple Icons](https://github.com/simple-icons/simple-icons), retrieved 2026-09-20. Source slugs: mysql, postgresql, sqlite, clickhouse, redis. CC0 license: `simple-icons-LICENSE.md`. Trademarks remain with their respective owners. These identify connection providers; they do not imply endorsement. SVG paths are unmodified.
 
 `project-add.svg`, `name-generate.svg`, `group-list.svg`, `current-time.svg`, `page-first.svg`, `page-last.svg`, `row-count.svg`, `index.svg`, `key.svg`, `import.svg`, `export.svg`, `refresh.svg` and `focus-cross.svg` are original project vector assets under the repository license. They contain paths only, with no font dependency.

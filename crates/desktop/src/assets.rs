@@ -1,6 +1,34 @@
 use gpui::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
 
+macro_rules! tool_icon_asset {
+    ($name:literal) => {
+        (
+            concat!("icons/tool-", $name, ".svg"),
+            include_bytes!(concat!("../assets/icons/tool-", $name, ".svg")),
+        )
+    };
+}
+
+const TOOL_ICONS: [(&str, &[u8]); 12] = [
+    tool_icon_asset!("compare"),
+    tool_icon_asset!("jwt"),
+    tool_icon_asset!("time"),
+    tool_icon_asset!("hash-sign"),
+    tool_icon_asset!("json"),
+    tool_icon_asset!("cron"),
+    tool_icon_asset!("base64-image"),
+    tool_icon_asset!("qr"),
+    tool_icon_asset!("http"),
+    tool_icon_asset!("text"),
+    tool_icon_asset!("password"),
+    tool_icon_asset!("id"),
+];
+
+pub fn tool_icon(index: usize) -> gpui_component::Icon {
+    gpui_component::Icon::default().path(TOOL_ICONS[index].0)
+}
+
 macro_rules! driver_brand {
     ($id:literal) => {
         (
@@ -45,6 +73,9 @@ pub fn driver_brand_image(id: &str, size: f32) -> gpui::Img {
 pub struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some((_, bytes)) = TOOL_ICONS.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
         if let Some((_, _, bytes)) = DRIVER_BRANDS.iter().find(|(_, name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
@@ -144,6 +175,12 @@ impl AssetSource for Assets {
     }
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = gpui_component_assets::Assets.list(path)?;
+        items.extend(
+            TOOL_ICONS
+                .iter()
+                .filter(|(name, _)| name.starts_with(path))
+                .map(|(name, _)| SharedString::from(*name)),
+        );
         items.extend(
             [
                 "icons/md-bold.svg",

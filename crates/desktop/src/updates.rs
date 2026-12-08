@@ -131,9 +131,6 @@ impl UpdateView {
             }
         }));
     }
-    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.check(false, window, cx);
-    }
     fn install_checked(&mut self, download: Download, window: &mut Window, cx: &mut Context<Self>) {
         if self.checking || self.downloading {
             return;

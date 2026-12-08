@@ -1057,7 +1057,7 @@ impl Workspace {
                                     {
                                         updates.view_available(window, cx);
                                     } else {
-                                        updates.open(window, cx);
+                                        updates.check(false, window, cx);
                                     }
                                 });
                             }

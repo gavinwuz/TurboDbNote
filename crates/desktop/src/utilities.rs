@@ -1,4 +1,4 @@
-use crate::locale::t;
+use crate::{assets::tool_icon, locale::t};
 use gpui::{prelude::*, *};
 use gpui_component::IconName;
 use gpui_component::{
@@ -13,6 +13,26 @@ use turbodbn_services::utilities as engine;
 #[path = "text_tool.rs"]
 mod text_tool;
 const TEXT_TOOL: usize = 9;
+const PASSWORD_TOOL: usize = 10;
+const ID_TOOL: usize = 11;
+#[path = "generator_tools.rs"]
+mod generator_tools;
+
+fn key_slot(signing: bool) -> (&'static str, &'static str, uuid::Uuid) {
+    if signing {
+        (
+            "signing-key.json",
+            "signing-key",
+            uuid::Uuid::from_u128(0xb76c0b716084489d807cac4da86a79cb),
+        )
+    } else {
+        (
+            "tool-secrets.json",
+            "tool-secrets",
+            uuid::Uuid::from_u128(0xd988c321a0ef43b58342a668f59ddca9),
+        )
+    }
+}
 
 pub fn selection_menu(mut menu: PopupMenu, input: Entity<InputState>, cx: &App) -> PopupMenu {
     let range = input.read(cx).selection_byte_range();
@@ -40,7 +60,7 @@ pub fn selection_menu(mut menu: PopupMenu, input: Entity<InputState>, cx: &App) 
     }
     menu
 }
-const KEYS: [&str; 10] = [
+const KEYS: [&str; 12] = [
     "tools.compare",
     "tools.jwt",
     "tools.timestamp",
@@ -51,6 +71,8 @@ const KEYS: [&str; 10] = [
     "tools.qr",
     "tools.http",
     "tools.text_processing",
+    "tools.password_tool",
+    "tools.id_tool",
 ];
 pub fn card(cx: &App) -> Div {
     div()
@@ -129,6 +151,15 @@ pub struct Tools {
     http: Entity<crate::http_tool::HttpTool>,
     time: Entity<crate::time_tool::TimeTool>,
     text: Entity<text_tool::TextTool>,
+    passwords: Entity<generator_tools::Generator>,
+    ids: Entity<generator_tools::Generator>,
+    signing: bool,
+    sign_url: Entity<InputState>,
+    sign_rule: Entity<InputState>,
+    sign_key: Entity<InputState>,
+    sign_output: Entity<InputState>,
+    sign_status: Option<SharedString>,
+    sign_comparison: Option<engine::generate::SignComparison>,
     window: AnyWindowHandle,
     kind: usize,
     input: Entity<InputState>,
@@ -242,11 +273,46 @@ impl Tools {
                 })
             });
         }
+        let sign_url = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let sign_rule = cx
+            .new(|cx| InputState::new(window, cx).placeholder("MD5(GameType+ServerID+{signKey})"));
+        let sign_key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(crate::locale::tr(
+                    cx,
+                    "tools.sign_key",
+                    &[("variable", "{signKey}")],
+                ))
+        });
+        let sign_output = cx.new(|cx| InputState::new(window, cx));
+        for field in [&sign_url, &sign_rule, &sign_key] {
+            subs.push(
+                cx.subscribe_in(field, window, |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.sign_status = None;
+                        this.sign_comparison = None;
+                        this.sign_output
+                            .update(cx, |output, cx| output.set_value("", window, cx));
+                        cx.notify();
+                    }
+                }),
+            );
+        }
         Self {
             focus: cx.focus_handle(),
             http: cx.new(|cx| crate::http_tool::HttpTool::new(operation_output, window, cx)),
             window: window.window_handle(),
             text: cx.new(|cx| text_tool::TextTool::new(window, cx)),
+            passwords: cx.new(|cx| generator_tools::Generator::new(true, window, cx)),
+            ids: cx.new(|cx| generator_tools::Generator::new(false, window, cx)),
+            signing: false,
+            sign_url,
+            sign_rule,
+            sign_key,
+            sign_output,
+            sign_status: None,
+            sign_comparison: None,
             time: cx.new(|cx| crate::time_tool::TimeTool::new(window, cx)),
             kind: 0,
             input,
@@ -289,7 +355,7 @@ impl Tools {
         }
     }
     pub fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        let kind = index.min(TEXT_TOOL);
+        let kind = index.min(ID_TOOL);
         if self.kind != kind {
             self.pasted_image = None;
         }
@@ -300,7 +366,7 @@ impl Tools {
             let handle = self.window;
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, cx| {
-                    let _ = owner.update(cx, |this, cx| this.load_key(window, cx));
+                    let _ = owner.update(cx, |this, cx| this.load_key(false, window, cx));
                 });
             });
         }
@@ -314,7 +380,7 @@ impl Tools {
         self.schedule(cx);
     }
     fn schedule(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.kind, 2 | 8 | TEXT_TOOL) {
+        if matches!(self.kind, 2 | 8 | TEXT_TOOL | PASSWORD_TOOL | ID_TOOL) {
             if self.kind == 8 {
                 self.http.update(cx, |http, cx| http.load_saved(cx));
             }
@@ -640,7 +706,8 @@ impl Tools {
         })
         .detach();
     }
-    fn clear_saved_key(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_saved_key(&self, signing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (file, namespace, _) = key_slot(signing);
         crate::feedback::confirm(
             t(cx, "tools.clear_key"),
             t(cx, "tools.clear_key_confirm"),
@@ -654,8 +721,8 @@ impl Tools {
                         .spawn(async move {
                             let path = path.map_err(|_| ())?;
                             crate::app_store::save(
-                                &path.with_file_name("tool-secrets.json"),
-                                "tool-secrets",
+                                &path.with_file_name(file),
+                                namespace,
                                 &Vec::<u8>::new(),
                                 16384,
                             )
@@ -671,24 +738,26 @@ impl Tools {
             },
         );
     }
-    fn save_key(&self, cx: &mut Context<Self>) {
-        let key = self.key.read(cx).value().to_string();
+    fn save_key(&self, signing: bool, cx: &mut Context<Self>) {
+        let (file, namespace, id) = key_slot(signing);
+        let key = if signing { &self.sign_key } else { &self.key }
+            .read(cx)
+            .value()
+            .to_string();
+        if key.is_empty() || key.len() > 4096 {
+            failure("tools.key_failed", cx);
+            return;
+        }
         let path = crate::preferences::Preferences::path();
         cx.spawn(async move |_, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let path = path.map_err(|_| "tools.key_failed")?;
-                    let id = uuid::Uuid::from_u128(0xd988c321a0ef43b58342a668f59ddca9);
                     let blob = turbodbn_services::password_protection::protect(id, &key)
                         .map_err(|_| "tools.key_failed")?;
-                    crate::app_store::save(
-                        &path.with_file_name("tool-secrets.json"),
-                        "tool-secrets",
-                        &blob,
-                        16384,
-                    )
-                    .map_err(|_| "tools.key_failed")
+                    crate::app_store::save(&path.with_file_name(file), namespace, &blob, 16384)
+                        .map_err(|_| "tools.key_failed")
                 })
                 .await;
             let _ = cx.update(|cx| match result {
@@ -698,11 +767,12 @@ impl Tools {
         })
         .detach();
     }
-    fn load_key(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn load_key(&self, signing: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(path) = crate::preferences::Preferences::path() else {
             return;
         };
-        let field = self.key.clone();
+        let (file, namespace, id) = key_slot(signing);
+        let field = if signing { &self.sign_key } else { &self.key }.clone();
         let before = field.read(cx).value();
         let handle = window.window_handle();
         cx.spawn(async move |_, cx| {
@@ -710,18 +780,15 @@ impl Tools {
                 .background_executor()
                 .spawn(async move {
                     let blob = crate::app_store::load::<Vec<u8>>(
-                        &path.with_file_name("tool-secrets.json"),
-                        "tool-secrets",
+                        &path.with_file_name(file),
+                        namespace,
                         16384,
                         |v| v.len() <= 16384,
                     )?;
                     if blob.is_empty() {
                         return Ok(String::new());
                     }
-                    turbodbn_services::password_protection::unprotect(
-                        uuid::Uuid::from_u128(0xd988c321a0ef43b58342a668f59ddca9),
-                        &blob,
-                    )
+                    turbodbn_services::password_protection::unprotect(id, &blob)
                 })
                 .await;
             let _ = handle.update(cx, |_, window, cx| match result {
@@ -1140,16 +1207,16 @@ impl Tools {
                                 .small()
                                 .ghost()
                                 .label(t(cx, "tools.remember_key"))
-                                .on_click(cx.listener(|this, _, _, cx| this.save_key(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| this.save_key(false, cx))),
                         )
                         .child(
                             Button::new("load-tool-key")
                                 .small()
                                 .ghost()
                                 .label(t(cx, "tools.load_key"))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.load_key(window, cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.load_key(false, window, cx)
+                                })),
                         )
                         .child(
                             Button::new("tool-clear-saved-key")
@@ -1157,7 +1224,7 @@ impl Tools {
                                 .ghost()
                                 .label(t(cx, "tools.clear_key"))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.clear_saved_key(window, cx)
+                                    this.clear_saved_key(false, window, cx)
                                 })),
                         ),
                 )
@@ -1863,8 +1930,11 @@ impl Tools {
     }
 
     fn render_content(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.kind == TEXT_TOOL {
-            return self.text.clone().into_any_element();
+        match self.kind {
+            TEXT_TOOL => return self.text.clone().into_any_element(),
+            PASSWORD_TOOL => return self.passwords.clone().into_any_element(),
+            ID_TOOL => return self.ids.clone().into_any_element(),
+            _ => {}
         }
         let options: Vec<&str> = match self.kind {
             2 => vec!["auto", "seconds", "milliseconds"],
@@ -1886,7 +1956,35 @@ impl Tools {
                     .child(self.time.clone())
                     .into_any_element();
             }
-            3 => return self.render_hash(cx).into_any_element(),
+            3 => {
+                return div()
+                    .v_flex()
+                    .size_full()
+                    .min_h_0()
+                    .child(
+                        div().h_flex().px_3().pt_2().gap_2().children(
+                            [(false, "tools.hash_digest"), (true, "tools.sign_tab")]
+                                .into_iter()
+                                .map(|(signing, label)| {
+                                    Button::new(("hash-sign-mode", usize::from(signing)))
+                                        .small()
+                                        .ghost()
+                                        .label(t(cx, label))
+                                        .selected(self.signing == signing)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.signing = signing;
+                                            cx.notify();
+                                        }))
+                                }),
+                        ),
+                    )
+                    .child(div().flex_1().min_h_0().child(if self.signing {
+                        self.render_signing(cx).into_any_element()
+                    } else {
+                        self.render_hash(cx).into_any_element()
+                    }))
+                    .into_any_element();
+            }
             4 => return self.render_json(cx).into_any_element(),
             _ => {}
         }
@@ -2190,20 +2288,8 @@ fn option_label(value: &str, cx: &App) -> SharedString {
 fn tool_entries() -> impl Iterator<Item = (usize, &'static str)> {
     std::iter::once(TEXT_TOOL)
         .chain(0..TEXT_TOOL)
+        .chain(PASSWORD_TOOL..=ID_TOOL)
         .map(|index| (index, KEYS[index]))
-}
-
-fn tool_icon(index: usize) -> IconName {
-    match index {
-        TEXT_TOOL => IconName::CaseSensitive,
-        0 => IconName::Replace,
-        1 => IconName::Eye,
-        2 | 5 => IconName::Calendar,
-        3 => IconName::Asterisk,
-        4 => IconName::SquareTerminal,
-        6 => IconName::Frame,
-        _ => IconName::LayoutDashboard,
-    }
 }
 
 fn failure(key: &str, cx: &mut App) {
@@ -2270,6 +2356,8 @@ impl Render for ToolDirectory {
                                         "qr 二维码",
                                         "http api 接口 请求",
                                         "text url 字符串 文本 编码 解码 转义 命名 拆分 合并",
+                                        "password random 密码 随机",
+                                        "uuid objectid mongo 唯一编号",
                                     ][*i]
                                         .contains(&filter)
                             })
