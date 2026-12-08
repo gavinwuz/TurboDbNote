@@ -83,6 +83,14 @@ fn main() {
         register_sql_highlighting();
         let diagnostics = diagnostics::start();
         let preferences = preferences::Preferences::load();
+        #[cfg(target_os = "windows")]
+        let preferences = {
+            let mut preferences = preferences;
+            if let Some(enabled) = autostart::installed_registration() {
+                preferences.general.autostart = enabled;
+            }
+            preferences
+        };
         if let Some(dark) = preferences.dark {
             gpui_component::Theme::change(
                 if dark {

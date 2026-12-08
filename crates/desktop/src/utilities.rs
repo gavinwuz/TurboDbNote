@@ -10,6 +10,10 @@ use gpui_component::{
 };
 use std::{collections::HashSet, ops::Range, sync::Arc};
 use turbodbn_services::utilities as engine;
+#[path = "text_tool.rs"]
+mod text_tool;
+const TEXT_TOOL: usize = 9;
+
 pub fn selection_menu(mut menu: PopupMenu, input: Entity<InputState>, cx: &App) -> PopupMenu {
     let range = input.read(cx).selection_byte_range();
     if range.is_empty() {
@@ -36,7 +40,7 @@ pub fn selection_menu(mut menu: PopupMenu, input: Entity<InputState>, cx: &App) 
     }
     menu
 }
-const KEYS: [&str; 9] = [
+const KEYS: [&str; 10] = [
     "tools.compare",
     "tools.jwt",
     "tools.timestamp",
@@ -46,6 +50,7 @@ const KEYS: [&str; 9] = [
     "tools.image",
     "tools.qr",
     "tools.http",
+    "tools.text_processing",
 ];
 pub fn card(cx: &App) -> Div {
     div()
@@ -61,7 +66,7 @@ pub fn card(cx: &App) -> Div {
                 .h_flex()
                 .flex_wrap()
                 .gap_2()
-                .children(KEYS.iter().enumerate().map(|(index, key)| {
+                .children(tool_entries().map(|(index, key)| {
                     Button::new(("tool-card", index))
                         .ghost()
                         .icon(tool_icon(index))
@@ -123,6 +128,7 @@ pub struct Tools {
     focus: FocusHandle,
     http: Entity<crate::http_tool::HttpTool>,
     time: Entity<crate::time_tool::TimeTool>,
+    text: Entity<text_tool::TextTool>,
     window: AnyWindowHandle,
     kind: usize,
     input: Entity<InputState>,
@@ -198,12 +204,20 @@ impl Tools {
         subs.push(cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify()));
         for field in [&input, &right, &json_input] {
             let weak = field.downgrade();
+            let owner = cx.entity().downgrade();
             field.update(cx, |state, _| {
-                state.set_context_menu_extension(move |mut menu, _, cx| {
+                state.set_context_menu_extension(move |mut menu, window, cx| {
                     let Some(field) = weak.upgrade() else {
                         return menu;
                     };
-                    menu = selection_menu(menu, field.clone(), cx);
+                    menu = if owner
+                        .upgrade()
+                        .is_some_and(|owner| owner.read(cx).kind == 0)
+                    {
+                        text_tool::editor_menu(menu, &field, window, cx)
+                    } else {
+                        selection_menu(menu, field.clone(), cx)
+                    };
                     for (url, label) in [(true, "tools.format_url"), (false, "tools.format_sql")] {
                         let field = field.clone();
                         menu = menu.item(PopupMenuItem::new(t(cx, label)).on_click(
@@ -232,6 +246,7 @@ impl Tools {
             focus: cx.focus_handle(),
             http: cx.new(|cx| crate::http_tool::HttpTool::new(operation_output, window, cx)),
             window: window.window_handle(),
+            text: cx.new(|cx| text_tool::TextTool::new(window, cx)),
             time: cx.new(|cx| crate::time_tool::TimeTool::new(window, cx)),
             kind: 0,
             input,
@@ -274,7 +289,7 @@ impl Tools {
         }
     }
     pub fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        let kind = index.min(8);
+        let kind = index.min(TEXT_TOOL);
         if self.kind != kind {
             self.pasted_image = None;
         }
@@ -299,7 +314,7 @@ impl Tools {
         self.schedule(cx);
     }
     fn schedule(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.kind, 2 | 8) {
+        if matches!(self.kind, 2 | 8 | TEXT_TOOL) {
             if self.kind == 8 {
                 self.http.update(cx, |http, cx| http.load_saved(cx));
             }
@@ -747,7 +762,7 @@ impl Tools {
         field: &Entity<InputState>,
         side: usize,
         label: &'static str,
-        extra: impl IntoIterator<Item = Button>,
+        extra: impl IntoIterator<Item = AnyElement>,
         cx: &App,
     ) -> Div {
         let mut extra = extra.into_iter().peekable();
@@ -1538,7 +1553,7 @@ impl Tools {
             &self.json_input,
             3,
             "tools.input",
-            (!visible).then(toggle),
+            (!visible).then(|| toggle().into_any_element()),
             cx,
         );
         let result = div()
@@ -1848,6 +1863,9 @@ impl Tools {
     }
 
     fn render_content(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.kind == TEXT_TOOL {
+            return self.text.clone().into_any_element();
+        }
         let options: Vec<&str> = match self.kind {
             2 => vec!["auto", "seconds", "milliseconds"],
             5 => vec!["5", "pomelo", "6", "7"],
@@ -2015,7 +2033,10 @@ impl Tools {
                 } else {
                     "tools.input"
                 },
-                paste.into_iter().chain(clear_image),
+                paste
+                    .into_iter()
+                    .chain(clear_image)
+                    .map(IntoElement::into_any_element),
                 cx,
             ));
         let output = div()
@@ -2166,8 +2187,15 @@ fn option_label(value: &str, cx: &App) -> SharedString {
     }
 }
 
+fn tool_entries() -> impl Iterator<Item = (usize, &'static str)> {
+    std::iter::once(TEXT_TOOL)
+        .chain(0..TEXT_TOOL)
+        .map(|index| (index, KEYS[index]))
+}
+
 fn tool_icon(index: usize) -> IconName {
     match index {
+        TEXT_TOOL => IconName::CaseSensitive,
         0 => IconName::Replace,
         1 => IconName::Eye,
         2 | 5 => IconName::Calendar,
@@ -2228,8 +2256,7 @@ impl Render for ToolDirectory {
                     .track_scroll(&self.scroll)
                     .overflow_y_scroll()
                     .children(
-                        KEYS.iter()
-                            .enumerate()
+                        tool_entries()
                             .filter(|(i, key)| {
                                 t(cx, key).to_lowercase().contains(&filter)
                                     || [
@@ -2242,6 +2269,7 @@ impl Render for ToolDirectory {
                                         "base64 图片",
                                         "qr 二维码",
                                         "http api 接口 请求",
+                                        "text url 字符串 文本 编码 解码 转义 命名 拆分 合并",
                                     ][*i]
                                         .contains(&filter)
                             })

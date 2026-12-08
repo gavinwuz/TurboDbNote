@@ -82,6 +82,7 @@ pub struct Workspace {
     update_status: String,
     updates: Entity<crate::updates::UpdateView>,
     _update_subscription: Subscription,
+    _update_observer: Subscription,
     pending_install: Option<crate::updates::Install>,
     install_launching: bool,
     _settings_subscription: Subscription,
@@ -755,6 +756,13 @@ impl Workspace {
                 );
             },
         );
+        let update_observer = cx.observe_in(&updates, window, |this, _, window, cx| {
+            #[cfg(target_os = "windows")]
+            this.sync_tray_update(window, cx);
+            #[cfg(not(target_os = "windows"))]
+            let _ = (this, window);
+            cx.notify();
+        });
         let startup_updates = updates.clone();
         cx.defer_in(window, move |_, window, cx| {
             startup_updates.update(cx, |updates, cx| updates.start(window, cx))
@@ -814,6 +822,7 @@ impl Workspace {
                 .unwrap_or_default(),
             updates,
             _update_subscription: update_subscription,
+            _update_observer: update_observer,
             pending_install: None,
             install_launching: false,
             dock,
@@ -985,18 +994,42 @@ impl Workspace {
         true
     }
     #[cfg(target_os = "windows")]
+    fn sync_tray_update(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tray) = &self.tray else { return };
+        let updates = self.updates.read(cx);
+        tray.set_update_available(updates.available_version().is_some());
+        if self.tray_ready
+            && crate::windows_tray::is_background(window)
+            && let Some(version) = updates.reminder_version()
+            && tray.notify_update(&crate::locale::tr(
+                cx,
+                "updates.status.available",
+                &[("version", version)],
+            ))
+        {
+            let updates = self.updates.clone();
+            cx.defer(move |cx| updates.update(cx, |view, cx| view.dismiss_reminder(cx)));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
     fn keep_in_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tray_ready {
             if self.remember_close_to_tray(cx) {
                 crate::windows_tray::hide(window);
+                self.sync_tray_update(window, cx);
             }
             return;
         }
         if self.tray.is_some() {
             return;
         }
-        let (tray, events) =
-            crate::windows_tray::Tray::start(&t(cx, "app.tray.open"), &t(cx, "app.close.exit"));
+        let (tray, events) = crate::windows_tray::Tray::start(
+            &t(cx, "app.tray.open"),
+            &t(cx, "app.close.exit"),
+            &t(cx, "updates.title"),
+            &t(cx, "updates.reminder.tray_available"),
+        );
         self.tray = Some(tray);
         self.tray_epoch = self.tray_epoch.wrapping_add(1);
         let epoch = self.tray_epoch;
@@ -1013,7 +1046,20 @@ impl Workspace {
                                 this.tray_ready = true;
                                 if this.remember_close_to_tray(cx) {
                                     crate::windows_tray::hide(window);
+                                    this.sync_tray_update(window, cx);
                                 }
+                            }
+                            Event::CheckUpdates | Event::ViewUpdate => {
+                                crate::windows_tray::restore(window);
+                                this.updates.update(cx, |updates, cx| {
+                                    if event == Event::ViewUpdate
+                                        && updates.available_version().is_some()
+                                    {
+                                        updates.view_available(window, cx);
+                                    } else {
+                                        updates.open(window, cx);
+                                    }
+                                });
                             }
                             Event::Open => crate::windows_tray::restore(window),
                             Event::Exit => this.exit_application(window, cx),
@@ -2061,6 +2107,11 @@ impl Render for Workspace {
                 }
                 cx.stop_propagation();
             }))
+            .children(
+                self.updates
+                    .read(cx)
+                    .render_reminder(self.updates.clone(), cx),
+            )
             .children(dialogs)
             .child(
                 div()

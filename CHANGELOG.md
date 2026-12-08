@@ -4,6 +4,10 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+- Check for stable updates hourly while the application is running, including in the Windows notification area. Show update reminders in the lower-right corner or through Windows notifications. Limit automatic reminders to three per version, with at least 24 hours between reminders and options to snooze or skip.
+- Select startup at Windows sign-in by default for new installations. Upgrades retain the existing choice.
+- Add Text Processing as the first tool, with side-by-side live results for URL and form encoding, JSON string escaping, line operations, and case conversions. Put the separator beside Paste and share conversion commands with the Text Compare context menu.
+
 ## [0.1.19] - 2026-12-07
 
 - Improve tool layouts and tab navigation. Add side-by-side and inline text comparison, simultaneous hash results, JSON formatting options, and a collapsible JSON preview with node copying and text selection.

@@ -247,7 +247,7 @@ Notebook 已接入独立 .note 草稿/文件保存、Markdown 预览、任务编
 
 - 双平台发布复用 .github/workflows/release.yml 与 scripts/release.ps1 / turbodbnote-tools prepare-release；两平台验证成功后才创建不可变版本标签并发布两个平台包。后续版本从双语 Unreleased 生成说明，不移动已发布标签；Linux 首版密码仅会话内存，Windows DPAPI／托盘／随包旧 MySQL DLL 不宣称跨平台。
 
-- 更新检查使用 GitHub 官方稳定发布，启动检查按 24 小时节流，手动检查不受限；用户明确点击后下载，按平台／安装方式选包并校验 SHA256。Windows 安装仅在处理未保存内容和未提交修改后正常退出，由辅助进程等待父进程退出再复验启动，不强制结束应用；绿色版和 Linux 手动替换。更新状态存入 connections.db 独立命名空间，检查／下载记录输出，SHA256 不等于独立发布签名。
+- 更新检查使用 GitHub 官方稳定发布，应用运行期间每小时后台检查一次（包括 Windows 托盘），手动检查不受限；每个版本自动提醒最多 3 次且间隔至少 24 小时，支持延后与跳过；Windows 首次安装默认勾选登录时启动；用户明确点击后下载，按平台／安装方式选包并校验 SHA256。Windows 安装仅在处理未保存内容和未提交修改后正常退出，由辅助进程等待父进程退出再复验启动，不强制结束应用；绿色版和 Linux 手动替换。更新状态存入 connections.db 独立命名空间，检查／下载记录输出，SHA256 不等于独立发布签名。
 
 - MySQL 数据库检测与对象浏览共用严格 UTF-8 元数据读取，兼容 BINARY 列标记；列表失败与连接成功分开反馈，不把解码失败归为权限不足。Note 的 SHOW DATABASES/SCHEMAS 及 SHOW TABLES/STATUS/VARIABLES 的 LIKE 单引号字面量筛选走有界只读通路，STATUS/VARIABLES 可带 SESSION/GLOBAL；保持已有命令许可和 AI 模式限制，不执行表达式过滤、会话控制或服务端授权。
 

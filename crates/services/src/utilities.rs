@@ -18,6 +18,7 @@ pub const KINDS: [&str; 8] = [
     "qr",
 ];
 mod circular_code;
+pub mod text;
 mod wechat_code;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

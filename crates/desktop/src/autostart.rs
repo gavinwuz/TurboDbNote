@@ -1,6 +1,27 @@
-//! Current-user login startup registration. Only changed by an explicit settings action.
+//! Current-user login startup registration.
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
     apply(enabled).map_err(|_| "settings.general.autostart_failed".into())
+}
+
+#[cfg(target_os = "windows")]
+pub fn installed_registration() -> Option<bool> {
+    use std::os::windows::process::CommandExt;
+    let executable = std::env::current_exe().ok()?;
+    if !executable.parent()?.join("unins000.exe").is_file() {
+        return None;
+    }
+    let system = std::env::var_os("SystemRoot")?;
+    let result = std::process::Command::new(std::path::Path::new(&system).join("System32/reg.exe"))
+        .creation_flags(0x08000000)
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "TurboDBNote",
+        ])
+        .output()
+        .ok()?;
+    Some(result.status.success())
 }
 
 #[cfg(target_os = "windows")]

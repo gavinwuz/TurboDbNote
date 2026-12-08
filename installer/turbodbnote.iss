@@ -60,6 +60,11 @@ Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+Name: "autostart"; Description: "{cm:AutoStart}"; Check: AllowInitialAutostart
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TurboDBNote"; ValueData: """{app}\turbodbnote.exe"""; Tasks: autostart; Flags: uninsdeletevalue; Check: AllowInitialAutostart
+
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "portable.flag"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -70,6 +75,8 @@ Name: "{autodesktop}\TurboDBNote"; Filename: "{app}\turbodbnote.exe"; WorkingDir
 ; No automatic launch and no deletion of user data directories on uninstall.
 
 [CustomMessages]
+english.AutoStart=Start TurboDBNote when I sign in
+chinesesimp.AutoStart=登录 Windows 时启动 TurboDBNote
 english.UpgradeConfirm=Upgrade TurboDBNote to {#AppVersion}? Your installation location and user data will be retained.
 chinesesimp.UpgradeConfirm=升级 TurboDBNote 到 {#AppVersion}？将保留安装位置和用户数据。
 
@@ -88,6 +95,12 @@ begin
   if ExistingInstall and not WizardSilent and
     (ExpandConstant('{param:TURBODBNUPDATE|0}') <> '1') then
     Result := MsgBox(CustomMessage('UpgradeConfirm'), mbConfirmation, MB_YESNO) = IDYES;
+end;
+
+function AllowInitialAutostart(): Boolean;
+begin
+  Result := not ExistingInstall and (ExpandConstant('{param:TURBODBNUPDATE|0}') <> '1') and
+    not RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'TurboDBNote');
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;

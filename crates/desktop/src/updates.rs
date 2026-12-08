@@ -7,7 +7,6 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
-    notification::{Notification, NotificationType},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,10 +20,18 @@ use turbodbn_services::updates::{
     self as service, Check, Download, PackageKind, Progress, Release,
 };
 
+const CHECK_INTERVAL: i64 = 3600;
+const REMINDER_INTERVAL: i64 = 86400;
+const MAX_REMINDERS: u8 = 3;
+
 #[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct Preferences {
     last_check: Option<i64>,
     skipped: Option<String>,
+    reminder_version: Option<String>,
+    reminder_count: u8,
+    remind_after: Option<i64>,
 }
 impl Preferences {
     fn load() -> Result<Self, String> {
@@ -42,7 +49,23 @@ impl Preferences {
     }
     fn due(&self, now: i64) -> bool {
         self.last_check
-            .is_none_or(|last| now < last || now.saturating_sub(last) >= 14400)
+            .is_none_or(|last| now < last || now.saturating_sub(last) >= CHECK_INTERVAL)
+    }
+    fn reserve_reminder(&mut self, version: &str, now: i64) -> bool {
+        if self.skipped.as_deref() == Some(version) {
+            return false;
+        }
+        if self.reminder_version.as_deref() != Some(version) {
+            self.reminder_version = Some(version.to_string());
+            self.reminder_count = 0;
+            self.remind_after = None;
+        }
+        if self.reminder_count >= MAX_REMINDERS || self.remind_after.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.reminder_count += 1;
+        self.remind_after = Some(now.saturating_add(REMINDER_INTERVAL));
+        true
     }
 }
 #[derive(Clone)]
@@ -52,6 +75,8 @@ pub struct UpdateView {
     release: Option<Release>,
     download: Option<Download>,
     checking: bool,
+    preferences_loaded: bool,
+    reminder_visible: bool,
     downloading: bool,
     progress: Option<Progress>,
     restart: bool,
@@ -72,6 +97,8 @@ impl UpdateView {
             release: None,
             download: None,
             checking: false,
+            preferences_loaded: false,
+            reminder_visible: false,
             downloading: false,
             progress: None,
             restart: true,
@@ -93,7 +120,7 @@ impl UpdateView {
         self.polling = Some(cx.spawn_in(window, async move |owner, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_secs(1800))
+                    .timer(std::time::Duration::from_secs(60))
                     .await;
                 if owner
                     .update_in(cx, |this, window, cx| this.check(true, window, cx))
@@ -251,27 +278,121 @@ impl UpdateView {
             output.update(cx, |output, cx| output.operation(record, cx));
         }
     }
-    fn notify_update(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.entity().downgrade();
-        window.push_notification(
-            Notification::new()
-                .with_type(NotificationType::Info)
-                .autohide(false)
-                .id1::<UpdateView>("new-version")
-                .message(self.status.clone())
-                .action(move |_, _, cx| {
-                    let view = view.clone();
-                    Button::new("view-update")
-                        .icon(IconName::ArrowDown)
-                        .label(t(cx, "updates.action.view"))
-                        .on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| this.open(window, cx));
-                        })
-                }),
-            cx,
-        );
+    pub fn available_version(&self) -> Option<&str> {
+        self.release
+            .as_ref()
+            .map(|release| release.tag_name.as_str())
     }
+
+    pub fn reminder_version(&self) -> Option<&str> {
+        if self.reminder_visible {
+            self.available_version()
+        } else {
+            None
+        }
+    }
+
+    pub fn view_available(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_reminder(cx);
+        self.show(window, cx);
+    }
+
+    pub fn dismiss_reminder(&mut self, cx: &mut Context<Self>) {
+        self.reminder_visible = false;
+        cx.notify();
+    }
+
+    pub fn render_reminder(&self, owner: Entity<Self>, cx: &App) -> Option<Div> {
+        let version = self.reminder_version()?;
+        let later = owner.clone();
+        let close = owner.clone();
+        let skip = owner.clone();
+        Some(
+            div()
+                .absolute()
+                .right_4()
+                .bottom_8()
+                .w(px(410.))
+                .max_w_full()
+                .v_flex()
+                .gap_2()
+                .p_3()
+                .bg(cx.theme().popover)
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded_lg()
+                .shadow_md()
+                .child(
+                    div()
+                        .h_flex()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::ArrowDown).text_color(cx.theme().accent_foreground),
+                        )
+                        .child(div().flex_1().font_semibold().child(tr(
+                            cx,
+                            "updates.status.available",
+                            &[("version", version)],
+                        )))
+                        .child(
+                            Button::new("dismiss-update-reminder")
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip(t(cx, "feedback.close"))
+                                .on_click(move |_, _, cx| {
+                                    close.update(cx, |view, cx| view.dismiss_reminder(cx))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(cx, "updates.reminder.message")),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("skip-reminder")
+                                .ghost()
+                                .label(t(cx, "updates.action.skip"))
+                                .disabled(self.checking || self.downloading)
+                                .on_click(move |_, _, cx| {
+                                    skip.update(cx, |view, cx| view.skip_reminder(cx))
+                                }),
+                        )
+                        .child(
+                            Button::new("snooze-update")
+                                .ghost()
+                                .label(t(cx, "updates.reminder.tomorrow"))
+                                .disabled(self.checking || self.downloading)
+                                .on_click(move |_, _, cx| {
+                                    later.update(cx, |view, cx| view.snooze_reminder(cx))
+                                }),
+                        )
+                        .child(
+                            Button::new("view-update-reminder")
+                                .primary()
+                                .label(t(cx, "updates.action.view"))
+                                .on_click(move |_, window, cx| {
+                                    owner.update(cx, |view, cx| view.view_available(window, cx))
+                                }),
+                        ),
+                ),
+        )
+    }
+
     pub fn check(&mut self, automatic: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if automatic
+            && self.preferences_loaded
+            && !self.preferences.due(chrono::Utc::now().timestamp())
+        {
+            return;
+        }
         if self.checking || self.downloading {
             if !automatic {
                 self.show(window, cx);
@@ -295,24 +416,31 @@ impl UpdateView {
             let mut preferences = Preferences::load()?;
             let now = chrono::Utc::now().timestamp();
             if automatic && !preferences.due(now) {
-                return Ok((preferences, None, false));
+                return Ok((preferences, None, false, false));
             }
             let result = service::latest(env!("CARGO_PKG_VERSION"));
             preferences.last_check = Some(now);
+            let remind = automatic
+                && matches!(&result, Ok(Check::Available(release))
+                if preferences.reserve_reminder(&release.tag_name, now));
             let saved = preferences.save().is_ok();
-            Ok::<_, String>((preferences, Some(result), saved))
+            Ok::<_, String>((preferences, Some(result), saved, remind))
         });
         self.task = Some(cx.spawn_in(window, async move |owner, cx| {
             let result = work.await;
-            let _ = owner.update_in(cx, |this, window, cx| {
+            let _ = owner.update_in(cx, |this, _, cx| {
                 this.checking = false;
                 match result {
-                    Ok((preferences, None, _)) => {
+                    Ok((preferences, None, _, _)) => {
+                        this.preferences_loaded = true;
                         this.preferences = preferences;
-                        this.status = t(cx, "updates.status.idle");
+                        if this.release.is_none() {
+                            this.status = t(cx, "updates.status.idle");
+                        }
                         this.log(id, Phase::Succeeded, started, 0, "-", cx);
                     }
-                    Ok((preferences, Some(result), saved)) => {
+                    Ok((preferences, Some(result), saved, remind)) => {
+                        this.preferences_loaded = true;
                         this.preferences = preferences;
                         this.log(
                             id,
@@ -345,18 +473,15 @@ impl UpdateView {
                                     &[("version", &release.tag_name)],
                                 );
                                 this.release = Some(release);
-                                if !automatic
-                                    || this.preferences.skipped.as_deref()
-                                        != this
-                                            .release
-                                            .as_ref()
-                                            .map(|release| release.tag_name.as_str())
-                                {
-                                    this.notify_update(window, cx);
-                                }
+                                this.reminder_visible = (this.reminder_visible
+                                    || (saved && remind))
+                                    && automatic
+                                    && this.preferences.skipped.as_deref()
+                                        != this.available_version();
                             }
                             Ok(Check::Current) => {
                                 this.release = None;
+                                this.reminder_visible = false;
                                 this.download = None;
                                 this.status = tr(
                                     cx,
@@ -369,6 +494,7 @@ impl UpdateView {
                             }
                             Ok(Check::NoRelease) => {
                                 this.release = None;
+                                this.reminder_visible = false;
                                 this.download = None;
                                 this.status = t(cx, "updates.status.no_release");
                             }
@@ -394,22 +520,43 @@ impl UpdateView {
         cx.notify();
     }
     fn skip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.skip_reminder(cx);
+        window.close_dialog(cx);
+    }
+    fn snooze_reminder(&mut self, cx: &mut Context<Self>) {
+        self.preferences.remind_after = Some(
+            chrono::Utc::now()
+                .timestamp()
+                .saturating_add(REMINDER_INTERVAL),
+        );
+        self.dismiss_reminder(cx);
+        self.save_preferences(cx);
+    }
+
+    fn skip_reminder(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_reminder(cx);
         self.preferences.skipped = self
             .release
             .as_ref()
             .map(|release| release.tag_name.clone());
+        self.save_preferences(cx);
+    }
+
+    fn save_preferences(&mut self, cx: &mut Context<Self>) {
+        let pending = self.preference_save.take();
         let preferences = self.preferences.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { preferences.save() });
+        let work = cx.background_executor().spawn(async move {
+            if let Some(pending) = pending {
+                pending.await;
+            }
+            preferences.save()
+        });
         self.preference_save = Some(cx.spawn(async move |_, cx| {
             if work.await.is_err() {
                 let _ =
                     cx.update(|cx| crate::feedback::error(t(cx, "updates.error.preferences"), cx));
             }
         }));
-        window.close_dialog(cx);
-        window.remove_notification::<UpdateView>(cx);
     }
     fn start_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.downloading || self.checking {
@@ -496,7 +643,7 @@ impl UpdateView {
                 }
             }
             let (release, result) = work.await;
-            let _ = owner.update_in(cx, |this, window, cx| {
+            let _ = owner.update_in(cx, |this, _, cx| {
                 this.downloading = false;
                 let bytes = this.progress.map_or(0, |progress| progress.bytes);
                 match result {
@@ -506,7 +653,6 @@ impl UpdateView {
                         this.download = Some(download);
                         this.status = t(cx, "updates.status.ready");
                         crate::feedback::success(this.status.clone(), cx);
-                        this.notify_update(window, cx);
                     }
                     Err(error) => {
                         let cancelled = error == "updates.status.cancelled";
@@ -913,12 +1059,28 @@ mod tests {
         let prefs = Preferences {
             last_check: Some(100000),
             skipped: Some("v0.2.0".into()),
+            ..Preferences::default()
         };
         assert!(!prefs.due(100001));
-        assert!(!prefs.due(114399));
-        assert!(prefs.due(114400));
+        assert!(!prefs.due(103599));
+        assert!(prefs.due(103600));
         assert!(prefs.due(99999));
         assert!(Preferences::default().due(100000));
+    }
+    #[test]
+    fn version_reminders_are_capped_and_skips_are_version_specific() {
+        let mut prefs = Preferences::default();
+        assert!(prefs.reserve_reminder("v0.2.0", 100));
+        assert!(!prefs.reserve_reminder("v0.2.0", 101));
+        assert!(prefs.reserve_reminder("v0.2.0", 86_500));
+        assert!(prefs.reserve_reminder("v0.2.0", 172_900));
+        assert!(!prefs.reserve_reminder("v0.2.0", 259_300));
+        let stored = serde_json::to_string(&prefs).unwrap();
+        let mut prefs: Preferences = serde_json::from_str(&stored).unwrap();
+        assert!(!prefs.reserve_reminder("v0.2.0", 345_700));
+        prefs.skipped = Some("v0.3.0".into());
+        assert!(!prefs.reserve_reminder("v0.3.0", 345_700));
+        assert!(prefs.reserve_reminder("v0.4.0", 345_700));
     }
     #[test]
     fn update_preferences_use_an_independent_sqlite_namespace() {
@@ -927,6 +1089,7 @@ mod tests {
         let prefs = Preferences {
             last_check: Some(100000),
             skipped: Some("v0.2.0".into()),
+            ..Preferences::default()
         };
         crate::app_store::save(&file, "updates", &prefs, 4096).unwrap();
         let loaded: Preferences = crate::app_store::load(

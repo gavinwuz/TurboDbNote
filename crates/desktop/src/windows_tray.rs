@@ -4,7 +4,7 @@ use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -15,20 +15,28 @@ use windows_sys::Win32::{
 const CALLBACK: u32 = WM_APP + 17;
 const OPEN: usize = 1;
 const EXIT: usize = 2;
+const CHECK_UPDATES: usize = 3;
+const VIEW_UPDATE: usize = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Ready,
     Open,
+    CheckUpdates,
+    ViewUpdate,
     Exit,
     Failed,
 }
 pub struct Tray {
     hwnd: Arc<AtomicUsize>,
+    update_available: Arc<AtomicBool>,
 }
 struct State {
     sender: Sender<Event>,
     open: Vec<u16>,
     exit: Vec<u16>,
+    check_updates: Vec<u16>,
+    view_update: Vec<u16>,
+    update_available: Arc<AtomicBool>,
     icon: NOTIFYICONDATAW,
     restart: u32,
 }
@@ -50,6 +58,9 @@ pub fn hide(window: &Window) {
         }
     }
 }
+pub fn is_background(window: &Window) -> bool {
+    hwnd(window).is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 })
+}
 pub fn restore(window: &mut Window) {
     if let Some(hwnd) = hwnd(window) {
         // SAFETY: live GPUI window. SHOW preserves maximized state; RESTORE is
@@ -69,12 +80,15 @@ pub fn restore(window: &mut Window) {
     window.activate_window();
 }
 impl Tray {
-    pub fn start(open: &str, exit: &str) -> (Self, Receiver<Event>) {
+    pub fn start(open: &str, exit: &str, check: &str, view: &str) -> (Self, Receiver<Event>) {
         let (sender, receiver) = async_channel::bounded(8);
         let hwnd = Arc::new(AtomicUsize::new(0));
         let owned = hwnd.clone();
         let open = wide(open);
         let exit = wide(exit);
+        let labels = [open, exit, wide(check), wide(view)];
+        let update_available = Arc::new(AtomicBool::new(false));
+        let menu_status = update_available.clone();
         let failure = sender.clone();
         if std::thread::Builder::new()
             .name("notification-area".into())
@@ -82,14 +96,50 @@ impl Tray {
                 // SAFETY: this thread exclusively owns the class, HWND, state and
                 // message loop. The Box remains valid until DestroyWindow returns.
                 unsafe {
-                    run(sender, owned, open, exit);
+                    run(sender, owned, labels, menu_status);
                 }
             })
             .is_err()
         {
             let _ = failure.try_send(Event::Failed);
         }
-        (Self { hwnd }, receiver)
+        (
+            Self {
+                hwnd,
+                update_available,
+            },
+            receiver,
+        )
+    }
+    pub fn set_update_available(&self, available: bool) {
+        self.update_available.store(available, Ordering::Relaxed);
+    }
+
+    pub fn notify_update(&self, message: &str) -> bool {
+        let hwnd = self.hwnd.load(Ordering::Acquire);
+        if hwnd == 0 || hwnd == usize::MAX {
+            return false;
+        }
+        unsafe {
+            let mut icon: NOTIFYICONDATAW = std::mem::zeroed();
+            icon.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            icon.hWnd = hwnd as HWND;
+            icon.uID = 1;
+            icon.uFlags = NIF_INFO;
+            icon.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+            for (dst, unit) in icon
+                .szInfoTitle
+                .iter_mut()
+                .zip("TurboDBNote".encode_utf16())
+            {
+                *dst = unit;
+            }
+            let limit = icon.szInfo.len() - 1;
+            for (dst, unit) in icon.szInfo[..limit].iter_mut().zip(message.encode_utf16()) {
+                *dst = unit;
+            }
+            Shell_NotifyIconW(NIM_MODIFY, &icon) != 0
+        }
     }
 }
 impl Drop for Tray {
@@ -111,7 +161,12 @@ impl Drop for Tray {
         }
     }
 }
-unsafe fn run(sender: Sender<Event>, shared: Arc<AtomicUsize>, open: Vec<u16>, exit: Vec<u16>) {
+unsafe fn run(
+    sender: Sender<Event>,
+    shared: Arc<AtomicUsize>,
+    [open, exit, check_updates, view_update]: [Vec<u16>; 4],
+    update_available: Arc<AtomicBool>,
+) {
     // SAFETY: all pointers are local, initialized and live through this loop.
     unsafe {
         let module = GetModuleHandleW(std::ptr::null());
@@ -133,6 +188,9 @@ unsafe fn run(sender: Sender<Event>, shared: Arc<AtomicUsize>, open: Vec<u16>, e
             sender,
             open,
             exit,
+            check_updates,
+            view_update,
+            update_available,
             icon: std::mem::zeroed(),
             restart: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
         });
@@ -230,10 +288,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     WM_LBUTTONDBLCLK => {
                         let _ = state.sender.try_send(Event::Open);
                     }
+                    NIN_BALLOONUSERCLICK => {
+                        let _ = state.sender.try_send(Event::ViewUpdate);
+                    }
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
                         let menu = CreatePopupMenu();
                         if !menu.is_null() {
                             AppendMenuW(menu, MF_STRING, OPEN, state.open.as_ptr());
+                            if state.update_available.load(Ordering::Relaxed) {
+                                AppendMenuW(
+                                    menu,
+                                    MF_STRING,
+                                    VIEW_UPDATE,
+                                    state.view_update.as_ptr(),
+                                );
+                            }
+                            AppendMenuW(
+                                menu,
+                                MF_STRING,
+                                CHECK_UPDATES,
+                                state.check_updates.as_ptr(),
+                            );
                             AppendMenuW(menu, MF_STRING, EXIT, state.exit.as_ptr());
                             let mut point = POINT { x: 0, y: 0 };
                             GetCursorPos(&mut point);
@@ -275,6 +350,8 @@ fn menu_event(command: usize) -> Option<Event> {
     match command {
         OPEN => Some(Event::Open),
         EXIT => Some(Event::Exit),
+        CHECK_UPDATES => Some(Event::CheckUpdates),
+        VIEW_UPDATE => Some(Event::ViewUpdate),
         _ => None,
     }
 }
