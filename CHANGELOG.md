@@ -4,6 +4,8 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+## [0.1.21] - 2026-12-08
+
 - Add batch password and identifier generators. Both default to ten results. Passwords support character groups and special-character exclusions. UUIDs support both cases and formats with or without hyphens, and the generator also supports MongoDB ObjectIDs.
 - Add URL signing to the hash tool. Build rules by selecting parameters in order from the query and fragment, store the signing key with Windows DPAPI, and compare the digest with the URL's Sign value.
 - Give all twelve tools distinct icons. Include the text processing tools, hourly update checks, and Windows sign-in startup options prepared for the previous release candidate.
