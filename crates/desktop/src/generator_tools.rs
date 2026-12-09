@@ -221,6 +221,25 @@ impl Render for Generator {
     }
 }
 
+pub(crate) fn sign_error(error: &SignError, cx: &App) -> SharedString {
+    match error {
+        SignError::InvalidRule => crate::locale::tr(
+            cx,
+            "tools.sign_invalid_rule",
+            &[("example", "MD5(a+b+{signKey})")],
+        ),
+        SignError::InvalidQuery => t(cx, "tools.sign_invalid_query"),
+        SignError::MissingKey => t(cx, "tools.sign_missing_key"),
+        SignError::Limit => t(cx, "tools.limit"),
+        SignError::MissingParameter(name) => {
+            crate::locale::tr(cx, "tools.sign_missing_parameter", &[("name", name)])
+        }
+        SignError::AmbiguousParameter(name) => {
+            crate::locale::tr(cx, "tools.sign_ambiguous_parameter", &[("name", name)])
+        }
+    }
+}
+
 impl Tools {
     fn append_sign_parameter(
         &mut self,
@@ -270,22 +289,7 @@ impl Tools {
         let rule = self.sign_rule.read(cx).value();
         let key = self.sign_key.read(cx).value();
         let result = generate::sign_url(&url, &rule, &key);
-        self.sign_status = result.as_ref().err().map(|error| match error {
-            SignError::InvalidRule => crate::locale::tr(
-                cx,
-                "tools.sign_invalid_rule",
-                &[("example", "MD5(a+b+{signKey})")],
-            ),
-            SignError::InvalidQuery => t(cx, "tools.sign_invalid_query"),
-            SignError::MissingKey => t(cx, "tools.sign_missing_key"),
-            SignError::Limit => t(cx, "tools.limit"),
-            SignError::MissingParameter(name) => {
-                crate::locale::tr(cx, "tools.sign_missing_parameter", &[("name", name)])
-            }
-            SignError::AmbiguousParameter(name) => {
-                crate::locale::tr(cx, "tools.sign_ambiguous_parameter", &[("name", name)])
-            }
-        });
+        self.sign_status = result.as_ref().err().map(|error| sign_error(error, cx));
         let digest = result.map(|signature| {
             self.sign_comparison = Some(signature.comparison);
             signature.digest
@@ -383,6 +387,22 @@ impl Tools {
                     .gap_2()
                     .flex_wrap()
                     .child(Input::new(&self.sign_key).cleanable(true).w(px(240.)))
+                    .child(
+                        Button::new("use-named-signing-key")
+                            .small()
+                            .ghost()
+                            .label(t(cx, "tools.http.sign_keys"))
+                            .on_click({
+                                let field = self.sign_key.clone();
+                                move |_, window, cx| {
+                                    crate::http_tool::extras::select_signing_key(
+                                        field.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                }
+                            }),
+                    )
                     .child(
                         Button::new("save-signing-key")
                             .small()

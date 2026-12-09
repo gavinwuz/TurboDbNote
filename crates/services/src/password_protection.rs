@@ -4,16 +4,25 @@ pub fn protect(id: Uuid, value: &str) -> Result<Vec<u8>, String> {
     if value.len() > 2560 {
         return Err("密码超过支持长度".into());
     }
-    transform(id, value.as_bytes(), true)
+    transform(id, value.as_bytes(), true, 65536)
 }
 pub fn unprotect(id: Uuid, value: &[u8]) -> Result<String, String> {
-    String::from_utf8(transform(id, value, false)?)
+    String::from_utf8(transform(id, value, false, 65536)?)
         .map_err(|_| "密码解密结果无效，请重新输入密码".into())
 }
+/// Protect a bounded application document using the same current-user DPAPI envelope.
+pub fn protect_document(id: Uuid, value: &str) -> Result<Vec<u8>, String> {
+    transform(id, value.as_bytes(), true, 2 * 1024 * 1024)
+}
+
+pub fn unprotect_document(id: Uuid, value: &[u8]) -> Result<String, String> {
+    String::from_utf8(transform(id, value, false, 2 * 1024 * 1024 + 65536)?)
+        .map_err(|_| "tools.http.store_decrypt".into())
+}
 #[cfg(windows)]
-fn transform(id: Uuid, value: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+fn transform(id: Uuid, value: &[u8], encrypt: bool, limit: usize) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
-    if value.len() > 65536 {
+    if value.len() > limit {
         return Err("加密密码记录过大".into());
     }
     let input = CRYPT_INTEGER_BLOB {
@@ -75,12 +84,20 @@ fn transform(id: Uuid, value: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     Ok(result)
 }
 #[cfg(not(windows))]
-fn transform(_: Uuid, _: &[u8], _: bool) -> Result<Vec<u8>, String> {
+fn transform(_: Uuid, _: &[u8], _: bool, _: usize) -> Result<Vec<u8>, String> {
     Err("当前平台不支持 Windows 密码保护，请使用会话密码".into())
 }
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    #[test]
+    fn application_documents_support_large_encrypted_payloads() {
+        let id = Uuid::new_v4();
+        let document = "x".repeat(80000);
+        assert!(protect(id, &document).is_err());
+        let encrypted = protect_document(id, &document).unwrap();
+        assert!(unprotect_document(id, &encrypted).is_ok_and(|value| value == document));
+    }
     #[test]
     fn encrypted_password_is_randomized_and_bound_to_reference() {
         let id = Uuid::new_v4();

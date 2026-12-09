@@ -175,7 +175,34 @@ pub struct Signature {
 }
 
 pub fn sign_url(url: &str, rule: &str, key: &str) -> Result<Signature, SignError> {
-    if url.len() > LIMIT || rule.len() > 4096 || key.len() > 4096 {
+    sign_parameters(parse_parameters(url)?.values, rule, key)
+}
+
+pub fn sign_fields(
+    fields: impl IntoIterator<Item = (String, String)>,
+    rule: &str,
+    key: &str,
+) -> Result<Signature, SignError> {
+    let mut parameters = HashMap::<String, Option<String>>::new();
+    for (name, value) in fields {
+        parameters
+            .entry(name.to_lowercase())
+            .and_modify(|old| {
+                if old.as_ref() != Some(&value) {
+                    *old = None;
+                }
+            })
+            .or_insert(Some(value));
+    }
+    sign_parameters(parameters, rule, key)
+}
+
+fn sign_parameters(
+    parameters: HashMap<String, Option<String>>,
+    rule: &str,
+    key: &str,
+) -> Result<Signature, SignError> {
+    if rule.len() > 4096 || key.len() > 4096 {
         return Err(SignError::Limit);
     }
     let (algorithm, fields) = rule.trim().split_once('(').ok_or(SignError::InvalidRule)?;
@@ -184,7 +211,7 @@ pub fn sign_url(url: &str, rule: &str, key: &str) -> Result<Signature, SignError
         return Err(SignError::InvalidRule);
     }
     let fields = fields.strip_suffix(')').ok_or(SignError::InvalidRule)?;
-    let fields: Vec<_> = fields.split('+').map(str::trim).collect();
+    let fields: Vec<_> = fields.split(['+', ',']).map(str::trim).collect();
     if fields.len() > 100
         || fields
             .iter()
@@ -193,7 +220,6 @@ pub fn sign_url(url: &str, rule: &str, key: &str) -> Result<Signature, SignError
         return Err(SignError::InvalidRule);
     }
 
-    let parameters = parse_parameters(url)?.values;
     let mut text = String::new();
     for field in fields {
         let value = if field.eq_ignore_ascii_case("{signKey}") {

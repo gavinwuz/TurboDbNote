@@ -1,11 +1,11 @@
 use crate::locale::t;
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, IconName, StyledExt,
+    ActiveTheme, Disableable, IconName, Selectable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
-    resizable::{h_resizable, resizable_panel, v_resizable},
+    resizable::{resizable_panel, v_resizable},
     table::{Table, TableState},
 };
 use std::sync::{
@@ -13,9 +13,18 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use turbodbn_services::http_tool as engine;
+#[path = "http_extras.rs"]
+pub(crate) mod extras;
+use crate::utilities::json_tree::JsonTree;
+use extras::{ActualRequest, Environment, HistoryRequest};
+
 type SavedPair = (String, String, bool, Option<std::path::PathBuf>);
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct SavedRequest {
+    #[serde(default)]
+    descriptions: Vec<Vec<String>>,
+    #[serde(default)]
+    documentation: RequestDocumentation,
     #[serde(default)]
     kinds: Vec<Vec<String>>,
     #[serde(default)]
@@ -23,6 +32,10 @@ struct SavedRequest {
     #[serde(default)]
     upload: Option<(String, std::path::PathBuf)>,
     name: String,
+    #[serde(default)]
+    remark: String,
+    #[serde(default)]
+    group: String,
     method: String,
     url: String,
     headers: Vec<(String, String)>,
@@ -32,9 +45,27 @@ struct SavedRequest {
     #[serde(default)]
     cookies: Vec<(String, String)>,
 }
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct RequestDocumentation {
+    request_schema: serde_json::Value,
+    request_examples: serde_json::Value,
+    responses: serde_json::Value,
+    response_examples: serde_json::Value,
+    path_parameters: serde_json::Value,
+}
+impl RequestDocumentation {
+    fn has_content(&self) -> bool {
+        !self.request_schema.is_null()
+            || !self.responses.is_null()
+            || !self.response_examples.is_null()
+    }
+}
+
 struct Pair {
+    description: Entity<InputState>,
     data_type: String,
     enabled: bool,
+    key_was_empty: bool,
     file: Option<std::path::PathBuf>,
     key: Entity<InputState>,
     value: Entity<InputState>,
@@ -42,19 +73,33 @@ struct Pair {
 }
 pub struct HttpTool {
     saved: Vec<SavedRequest>,
-    history: Vec<(String, String, u16)>,
+    history: Vec<HistoryRequest>,
+    show_saved: bool,
+    expanded_history: std::collections::HashSet<String>,
+    expanded_saved: std::collections::HashSet<String>,
     history_scroll: ScrollHandle,
     output: Entity<crate::chat::AiLog>,
     task_id: uuid::Uuid,
     started: std::time::Instant,
     url: Entity<InputState>,
+    remark: Entity<InputState>,
+    remark_editing: bool,
+    documentation: RequestDocumentation,
+    documentation_tree: Entity<JsonTree>,
+    group: String,
+    environments: Vec<Environment>,
+    saved_target: Option<(String, String)>,
+    environment: usize,
+    json_tree: Entity<JsonTree>,
+    pending_save: Option<Task<()>>,
+    saved_revision: u64,
     body: Entity<InputState>,
     file_field: Entity<InputState>,
     params: Vec<Pair>,
     headers: Vec<Pair>,
     form: Vec<Pair>,
     cookies: Vec<Pair>,
-    sent_snapshot: String,
+    sent_snapshot: Option<ActualRequest>,
     show_auto: bool,
     request_width: f32,
     request_height: f32,
@@ -92,21 +137,41 @@ impl HttpTool {
                 this.sync_parameters(window, cx);
             }
         });
+        let body_sub = cx.subscribe(&body, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         Self {
             saved: vec![],
             history: vec![],
+            show_saved: false,
+            expanded_history: Default::default(),
+            expanded_saved: Default::default(),
             history_scroll: ScrollHandle::new(),
             output,
             task_id: uuid::Uuid::new_v4(),
             started: std::time::Instant::now(),
             url,
+            remark: cx
+                .new(|cx| InputState::new(window, cx).placeholder(t(cx, "tools.http.remark"))),
+            remark_editing: false,
+            documentation: RequestDocumentation::default(),
+            documentation_tree: cx.new(JsonTree::new),
+            group: String::new(),
+            saved_target: None,
+            environments: vec![],
+            environment: 0,
+            json_tree: cx.new(JsonTree::new),
+            pending_save: None,
+            saved_revision: 0,
             body,
             file_field,
             params: vec![],
             headers: vec![],
             form: vec![],
             cookies: vec![],
-            sent_snapshot: String::new(),
+            sent_snapshot: None,
             show_auto: false,
             request_width: 800.,
             request_height: 420.,
@@ -133,12 +198,38 @@ impl HttpTool {
             last_url: String::new(),
             window: window.window_handle(),
             scroll: ScrollHandle::new(),
-            _subs: vec![sub],
+            _subs: vec![sub, body_sub],
         }
     }
     fn save_request(&mut self, cx: &mut Context<Self>) {
         let url = self.url.read(cx).value().to_string();
+        let mut documentation = self.documentation.clone();
+        if let Some(response) = &self.result {
+            let example = serde_json::json!({
+                "code": response.status,
+                "contentType": response.content_type,
+                "data": response.body,
+            });
+            if !documentation.response_examples.is_array() {
+                documentation.response_examples = serde_json::json!([]);
+            }
+            if let Some(examples) = documentation.response_examples.as_array_mut()
+                && !examples.contains(&example)
+                && examples.len() < 32
+            {
+                examples.push(example);
+            }
+        }
         let entry = SavedRequest {
+            descriptions: [&self.params, &self.headers, &self.form, &self.cookies]
+                .into_iter()
+                .map(|rows| {
+                    rows.iter()
+                        .map(|pair| pair.description.read(cx).value().to_string())
+                        .collect()
+                })
+                .collect(),
+            documentation,
             kinds: [&self.params, &self.headers, &self.form, &self.cookies]
                 .into_iter()
                 .map(|rows| rows.iter().map(|p| p.data_type.clone()).collect())
@@ -162,6 +253,8 @@ impl HttpTool {
                 .file
                 .clone()
                 .map(|f| (self.file_field.read(cx).value().to_string(), f)),
+            remark: self.remark.read(cx).value().trim().to_owned(),
+            group: self.group.clone(),
             name: format!("{} {}", self.method, url.split('?').next().unwrap_or(&url)),
             method: self.method.clone(),
             url,
@@ -171,46 +264,86 @@ impl HttpTool {
             fields: values(&self.form, cx),
             cookies: values(&self.cookies, cx),
         };
-        self.saved
-            .retain(|s| !(s.url == entry.url && s.method == entry.method));
+        let previous = self.saved_target.as_ref();
+        self.saved.retain(|s| {
+            s.group != entry.group
+                || (!(s.url == entry.url && s.method == entry.method)
+                    && !previous.is_some_and(|(method, url)| *method == s.method && *url == s.url))
+        });
+        self.saved_target = Some((entry.method.clone(), entry.url.clone()));
         self.saved.insert(0, entry);
         self.saved.truncate(50);
+        self.persist_saved(cx);
+    }
+    fn persist_saved(&mut self, cx: &mut Context<Self>) {
+        self.saved_revision = self.saved_revision.wrapping_add(1);
         let saved = self.saved.clone();
-        cx.spawn(async move |_, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let path = crate::preferences::Preferences::path().map_err(|_| ())?;
-                    let text = serde_json::to_string(&saved).map_err(|_| ())?;
-                    let bytes = turbodbn_services::password_protection::protect(
-                        uuid::Uuid::from_u128(0xcde5f204bf234d74933e890d2404c1c8),
-                        &text,
-                    )
-                    .map_err(|_| ())?;
-                    crate::app_store::save(
-                        &path.with_file_name("http-requests.json"),
-                        "http-requests",
-                        &bytes,
-                        8 * 1024 * 1024,
-                    )
-                    .map_err(|_| ())
-                })
-                .await;
+        let pending = self.pending_save.take();
+        self.pending_save = Some(cx.spawn(async move |_, cx| {
+            if let Some(pending) = pending {
+                pending.await;
+            }
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        extras::save_encrypted("http-requests", extras::SAVED_ID, &saved)
+                    })
+                    .await;
             let _ = cx.update(|cx| {
                 if result.is_ok() {
-                    crate::feedback::success(t(cx, "tools.http.saved"), cx)
-                } else {
-                    crate::feedback::error(t(cx, "tools.key_failed"), cx)
+                    crate::feedback::success(t(cx, "tools.http.saved"), cx);
+                } else if let Err(error) = result {
+                    let message = crate::locale::message(cx, &error);
+                    crate::feedback::action_error(
+                        message.clone(),
+                        t(cx, "export.error.details"),
+                        move |window, cx| {
+                            let detail = format!(
+                                "{}\nStage: http-request-storage\nApp: {}",
+                                message,
+                                env!("CARGO_PKG_VERSION")
+                            );
+                            window.open_dialog(cx, move |dialog, _, cx| {
+                                let copy = detail.clone();
+                                dialog
+                                    .title(t(cx, "export.error.details"))
+                                    .child(detail.clone())
+                                    .child(
+                                        crate::feedback::actions()
+                                            .child(crate::feedback::close_button(cx))
+                                            .child(
+                                                Button::new("copy-http-storage-detail")
+                                                    .label(t(cx, "feedback.copy"))
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(copy.clone()),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                            });
+                        },
+                        cx,
+                    );
                 }
             });
-        })
-        .detach();
+        }));
         cx.notify();
     }
     fn open_saved(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(saved) = self.saved.get(index).cloned() else {
             return;
         };
+        self.group = saved.group.clone();
+        self.saved_target = Some((saved.method.clone(), saved.url.clone()));
+        self.remark_editing = false;
+        self.documentation = saved.documentation.clone();
+        let doc = serde_json::to_string_pretty(&self.documentation).unwrap_or_default();
+        self.documentation_tree
+            .update(cx, |tree, cx| tree.set_pretty(doc, cx));
+        self.remark.update(cx, |input, cx| {
+            input.set_value(saved.remark.clone(), window, cx)
+        });
         self.cookies = saved
             .cookies
             .into_iter()
@@ -241,7 +374,7 @@ impl HttpTool {
                     rows.into_iter()
                         .map(|(k, v, enabled, file)| {
                             let mut p = self.pair(k, v, kind, window, cx);
-                            p.enabled = enabled;
+                            p.enabled = enabled && !p.key.read(cx).value().trim().is_empty();
                             if file.is_some() {
                                 p.data_type = "file".into();
                             }
@@ -274,6 +407,21 @@ impl HttpTool {
                 }
             }
         }
+        for (rows, descriptions) in [
+            &mut self.params,
+            &mut self.headers,
+            &mut self.form,
+            &mut self.cookies,
+        ]
+        .into_iter()
+        .zip(saved.descriptions)
+        {
+            for (pair, description) in rows.iter_mut().zip(descriptions) {
+                pair.description
+                    .update(cx, |input, cx| input.set_value(description, window, cx));
+            }
+        }
+        self.sync_url(window, cx);
         self.file = saved.upload.as_ref().map(|(_, p)| p.clone());
         if let Some((field, _)) = saved.upload {
             self.file_field
@@ -284,6 +432,7 @@ impl HttpTool {
         cx.notify();
     }
     pub fn load_saved(&mut self, cx: &mut Context<Self>) {
+        let revision = self.saved_revision;
         cx.spawn(async move |owner, cx| {
             let result = cx
                 .background_executor()
@@ -297,9 +446,16 @@ impl HttpTool {
                     )
                     .map_err(|_| ())?;
                     if bytes.is_empty() {
-                        return Ok(Vec::<SavedRequest>::new());
+                        return Ok((
+                            Vec::<SavedRequest>::new(),
+                            extras::load_encrypted::<Vec<Environment>>(
+                                "http-environments",
+                                extras::ENV_ID,
+                            )
+                            .unwrap_or_default(),
+                        ));
                     }
-                    let text = turbodbn_services::password_protection::unprotect(
+                    let text = turbodbn_services::password_protection::unprotect_document(
                         uuid::Uuid::from_u128(0xcde5f204bf234d74933e890d2404c1c8),
                         &bytes,
                     )
@@ -308,12 +464,20 @@ impl HttpTool {
                     if saved.len() > 50 {
                         return Err(());
                     }
-                    Ok(saved)
+                    let environments = extras::load_encrypted::<Vec<Environment>>(
+                        "http-environments",
+                        extras::ENV_ID,
+                    )
+                    .unwrap_or_default();
+                    Ok((saved, environments))
                 })
                 .await;
             let _ = owner.update(cx, |this, cx| {
-                if let Ok(saved) = result {
+                if this.saved_revision == revision
+                    && let Ok((saved, environments)) = result
+                {
                     this.saved = saved;
+                    this.environments = environments;
                 }
                 cx.notify();
             });
@@ -338,6 +502,7 @@ impl HttpTool {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Pair {
+        let enabled = !key.trim().is_empty();
         let key = cx.new(|cx| InputState::new(window, cx).default_value(key));
         let masked = kind == 3
             || kind == 1
@@ -358,8 +523,21 @@ impl HttpTool {
             subs.push(cx.subscribe_in(
                 input,
                 window,
-                move |this, _, event: &InputEvent, window, cx| {
+                move |this, source, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::Change) {
+                        let rows = match kind {
+                            0 => &mut this.params,
+                            1 => &mut this.headers,
+                            3 => &mut this.cookies,
+                            _ => &mut this.form,
+                        };
+                        if let Some(pair) = rows.iter_mut().find(|pair| &pair.key == source) {
+                            let empty = pair.key.read(cx).value().trim().is_empty();
+                            if empty != pair.key_was_empty {
+                                pair.enabled = !empty;
+                                pair.key_was_empty = empty;
+                            }
+                        }
                         if kind == 0 && !this.syncing {
                             this.sync_url(window, cx);
                         }
@@ -376,15 +554,18 @@ impl HttpTool {
                                     .update(cx, |value, cx| value.set_masked(masked, window, cx));
                             }
                         }
-                        this.ensure_row(kind, window, cx);
                         cx.notify();
                     }
                 },
             ));
         }
         Pair {
+            description: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(t(cx, "tools.http.variable_description"))
+            }),
             data_type: "string".into(),
-            enabled: true,
+            enabled,
+            key_was_empty: !enabled,
             file: None,
             key,
             value,
@@ -398,11 +579,7 @@ impl HttpTool {
             3 => &self.cookies,
             _ => &self.form,
         };
-        if rows.len() < 1000
-            && rows
-                .last()
-                .is_none_or(|p| !p.key.read(cx).value().is_empty())
-        {
+        if rows.is_empty() {
             let row = self.pair(String::new(), String::new(), kind, window, cx);
             match kind {
                 0 => self.params.push(row),
@@ -423,7 +600,7 @@ impl HttpTool {
             cx.notify();
             return;
         }
-        if let Ok(parameters) = engine::parameters(&url) {
+        if let Ok(parameters) = extras::draft_parameters(&url) {
             self.params = parameters
                 .into_iter()
                 .take(1000)
@@ -434,7 +611,7 @@ impl HttpTool {
     }
     fn sync_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pairs = values(&self.params, cx);
-        if let Ok(url) = engine::with_parameters(self.url.read(cx).value().as_ref(), &pairs) {
+        if let Ok(url) = extras::draft_url(self.url.read(cx).value().as_ref(), &pairs) {
             self.syncing = true;
             self.last_url = url.clone();
             self.url
@@ -486,6 +663,7 @@ impl HttpTool {
     fn request_signature(&self, cx: &App) -> String {
         serde_json::to_string(&(
             &self.method,
+            self.environments.get(self.environment),
             self.url.read(cx).value().to_string(),
             values(&self.headers, cx),
             &self.mode,
@@ -505,16 +683,7 @@ impl HttpTool {
         if self.busy {
             return;
         }
-        self.task_id = uuid::Uuid::new_v4();
-        self.started = std::time::Instant::now();
-        self.log(crate::operation_log::Phase::Started, cx);
-        self.sequence += 1;
-        let sequence = self.sequence;
-        self.busy = true;
         self.error = "".into();
-        self.result = None;
-        self.cancel = Arc::new(AtomicBool::new(false));
-        let cancel = self.cancel.clone();
         let mut request_headers = values(&self.headers, cx);
         let cookies = values(&self.cookies, cx);
         if !cookies.is_empty() {
@@ -545,11 +714,11 @@ impl HttpTool {
                     .join("; "),
             ));
         }
-        let request = engine::Request {
+        let mut request = engine::Request {
             files: self
                 .form
                 .iter()
-                .filter(|p| p.enabled)
+                .filter(|p| p.enabled && !p.key.read(cx).value().trim().is_empty())
                 .filter_map(|p| {
                     p.file
                         .clone()
@@ -570,7 +739,24 @@ impl HttpTool {
                 None
             },
         };
-        self.sent_snapshot = redacted_request(&request);
+        if let Err(name) = self.resolve_request(&mut request, cx) {
+            self.error = crate::locale::tr(cx, "tools.http.variable_missing", &[("name", &name)]);
+            cx.notify();
+            return;
+        }
+        self.task_id = uuid::Uuid::new_v4();
+        self.started = std::time::Instant::now();
+        self.log(crate::operation_log::Phase::Started, cx);
+        self.sequence += 1;
+        let sequence = self.sequence;
+        self.busy = true;
+        self.result = None;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        self.sent_snapshot = None;
+        let history_request = HistoryRequest::new(&request, &self.remark.read(cx).value());
+        self.json_tree
+            .update(cx, |tree, cx| tree.set_pretty(String::new(), cx));
         let handle = self.window;
         let output = self.response.clone();
         cx.defer(move |cx| {
@@ -579,9 +765,12 @@ impl HttpTool {
             });
         });
         self.task = Some(cx.spawn(async move |owner, cx| {
-            let result = cx
+            let (snapshot, result) = cx
                 .background_executor()
-                .spawn(async move { engine::send(request, cancel) })
+                .spawn(async move {
+                    let snapshot = ActualRequest::new(&request);
+                    (snapshot, engine::send(request, cancel))
+                })
                 .await;
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = owner.update(cx, |this, cx| {
@@ -589,6 +778,7 @@ impl HttpTool {
                         return;
                     }
                     this.busy = false;
+                    this.sent_snapshot = Some(snapshot);
                     this.log(
                         if this.cancel.load(Ordering::Relaxed) {
                             crate::operation_log::Phase::Cancelled
@@ -613,15 +803,10 @@ impl HttpTool {
                             } else {
                                 0
                             };
-                            if let Ok(mut url) =
-                                reqwest::Url::parse(this.url.read(cx).value().as_ref())
-                            {
-                                url.set_query(None);
-                                url.set_fragment(None);
-                                this.history.insert(
-                                    0,
-                                    (this.method.clone(), url.to_string(), response.status),
-                                );
+                            if let Some(mut entry) = history_request {
+                                entry.status = response.status;
+                                entry.elapsed = response.elapsed_ms;
+                                this.history.insert(0, entry);
                                 this.history.truncate(50);
                             }
                             this.result = Some(response);
@@ -639,6 +824,26 @@ impl HttpTool {
         cx.notify();
     }
     fn update_response(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view == 7 {
+            self.response.update(cx, |input, cx| {
+                input.set_value(
+                    self.documentation_tree.read(cx).text().to_owned(),
+                    window,
+                    cx,
+                )
+            });
+            return;
+        }
+        if self.view == 6 {
+            let text = self
+                .sent_snapshot
+                .as_ref()
+                .map(ActualRequest::copy_text)
+                .unwrap_or_default();
+            self.response
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+            return;
+        }
         let Some(result) = &self.result else {
             return;
         };
@@ -656,9 +861,12 @@ impl HttpTool {
                 .map(|(_, v)| mask_cookie(v))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            6 => self.sent_snapshot.clone(),
             _ => result.body.clone(),
         };
+        if self.view == 1 {
+            self.json_tree
+                .update(cx, |tree, cx| tree.set_pretty(text.clone(), cx));
+        }
         self.response
             .update(cx, |input, cx| input.set_value(text, window, cx));
         let cookie_view = self.view == 5;
@@ -725,10 +933,16 @@ impl HttpTool {
             3 => &self.cookies,
             _ => &self.form,
         };
-        let rows = values(pairs, cx);
+        let rows = pairs.iter().filter(|pair| {
+            pair.enabled && pair.file.is_none() && !pair.key.read(cx).value().is_empty()
+        });
         let mut writer = csv::Writer::from_writer(Vec::new());
-        for (k, v) in rows {
-            let _ = writer.write_record([k, v]);
+        for pair in rows {
+            let _ = writer.write_record([
+                pair.key.read(cx).value().as_ref(),
+                pair.data_type.as_str(),
+                pair.value.read(cx).value().as_ref(),
+            ]);
         }
         let text = String::from_utf8(writer.into_inner().unwrap_or_default()).unwrap_or_default();
         let field = cx.new(|cx| {
@@ -758,28 +972,58 @@ impl HttpTool {
                                     .on_click(move |_, window, cx| {
                                         match parse_pairs(field.read(cx).value().as_ref()) {
                                             Ok(rows) => {
-                                                let _ = owner.update(cx, |this, cx| {
-                                                    let rows = rows
-                                                        .into_iter()
-                                                        .map(|(k, v)| {
-                                                            this.pair(k, v, kind, window, cx)
-                                                        })
-                                                        .collect();
-                                                    match kind {
-                                                        0 => {
-                                                            this.params = rows;
-                                                            this.sync_url(window, cx);
-                                                        }
-                                                        1 => this.headers = rows,
-                                                        3 => this.cookies = rows,
-                                                        _ => this.form = rows,
-                                                    }
-                                                    cx.notify();
-                                                });
-                                                window.close_dialog(cx);
+                                                let preview = rows
+                                                    .iter()
+                                                    .take(50)
+                                                    .map(|(name, kind, _)| {
+                                                        format!("{name}  ·  {kind}")
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n");
+                                                let owner = owner.clone();
+                                                crate::feedback::confirm_preview(
+                                                    t(cx, "tools.http.bulk"),
+                                                    preview,
+                                                    window,
+                                                    cx,
+                                                    move |window, cx| {
+                                                        let _ = owner.update(cx, |this, cx| {
+                                                            let rows = rows
+                                                                .iter()
+                                                                .cloned()
+                                                                .map(|(k, data_type, v)| {
+                                                                    let mut pair = this.pair(
+                                                                        k, v, kind, window, cx,
+                                                                    );
+                                                                    pair.data_type = data_type;
+                                                                    pair
+                                                                })
+                                                                .collect();
+                                                            match kind {
+                                                                0 => {
+                                                                    this.params = rows;
+                                                                    this.sync_url(window, cx);
+                                                                }
+                                                                1 => this.headers = rows,
+                                                                3 => this.cookies = rows,
+                                                                _ => {
+                                                                    this.form.retain(|pair| {
+                                                                        pair.file.is_some()
+                                                                    });
+                                                                    this.form.extend(rows);
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                );
                                             }
-                                            Err(()) => crate::feedback::error(
-                                                t(cx, "tools.http.invalid"),
+                                            Err(line) => crate::feedback::error(
+                                                crate::locale::tr(
+                                                    cx,
+                                                    "tools.http.bulk_row",
+                                                    &[("line", &line.to_string())],
+                                                ),
                                                 cx,
                                             ),
                                         }
@@ -803,6 +1047,7 @@ impl HttpTool {
                     .h_flex()
                     .gap_2()
                     .child(t(cx, "tools.http.key"))
+                    .child(t(cx, "tools.http.type"))
                     .child(t(cx, "tools.http.value"))
                     .child(
                         Button::new("bulk-pairs")
@@ -934,6 +1179,9 @@ impl HttpTool {
                                 }),
                         )
                     })
+                    .when(kind == 0 || kind == 2 && self.mode != "file", |row| {
+                        row.child(div().w(px(68.)).truncate().child(pair.data_type.clone()))
+                    })
                     .when(kind == 2 && self.mode == "file", |row| {
                         row.child(
                             Button::new(("form-field-type", i))
@@ -1021,6 +1269,51 @@ impl HttpTool {
                             )
                         },
                     )
+                    .when(
+                        (kind == 0 || kind == 2)
+                            && !pair.key.read(cx).value().trim().is_empty()
+                            && pair.data_type != "file",
+                        |row| {
+                            let target = pair.value.clone();
+                            row.child(
+                                Button::new(("sign-http-field", i))
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::SquareTerminal)
+                                    .tooltip(t(cx, "tools.http.sign"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.sign_field(kind, target.clone(), window, cx)
+                                    })),
+                            )
+                        },
+                    )
+                    .child({
+                        let field = pair.description.clone();
+                        Button::new(("edit-http-field-description", i))
+                            .small()
+                            .ghost()
+                            .icon(IconName::File)
+                            .tooltip(if field.read(cx).value().is_empty() {
+                                t(cx, "tools.http.variable_description")
+                            } else {
+                                field.read(cx).value()
+                            })
+                            .on_click(move |_, window, cx| {
+                                let field = field.clone();
+                                window.open_dialog(cx, move |dialog, _, cx| {
+                                    dialog
+                                        .title(t(cx, "tools.http.variable_description"))
+                                        .child(Input::new(&field).cleanable(true))
+                                        .footer(|_, _, _, cx| {
+                                            vec![
+                                                crate::feedback::footer_actions()
+                                                    .child(crate::feedback::close_button(cx))
+                                                    .into_any_element(),
+                                            ]
+                                        })
+                                });
+                            })
+                    })
                     .child(
                         Button::new(("remove-pair", i))
                             .ghost()
@@ -1054,7 +1347,8 @@ impl HttpTool {
                 .label(t(cx, "tools.http.add"))
                 .disabled(self.busy)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    let pair = this.pair(String::new(), String::new(), kind, window, cx);
+                    let mut pair = this.pair(String::new(), String::new(), kind, window, cx);
+                    pair.enabled = true;
                     match kind {
                         0 => this.params.push(pair),
                         1 => this.headers.push(pair),
@@ -1073,7 +1367,7 @@ fn values(pairs: &[Pair], cx: &App) -> Vec<(String, String)> {
         .filter(|p| p.enabled && p.data_type != "file")
         .filter_map(|p| {
             let key = p.key.read(cx).value().to_string();
-            (!key.is_empty()).then(|| (key, p.value.read(cx).value().to_string()))
+            (!key.trim().is_empty()).then(|| (key, p.value.read(cx).value().to_string()))
         })
         .collect()
 }
@@ -1149,13 +1443,88 @@ impl Render for HttpTool {
                     })),
             );
         }
-        header = header.w_full().child(
-            Button::new("save-http-request")
-                .label(t(cx, "tools.http.save"))
-                .disabled(self.busy)
-                .on_click(cx.listener(|this, _, _, cx| this.save_request(cx))),
-        );
-        let mut request = div().v_flex().w_full().gap_2().child(
+        let management = div()
+            .h_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_flex()
+                    .gap_1()
+                    .when(self.remark_editing, |row| {
+                        row.child(Input::new(&self.remark).cleanable(true).flex_1())
+                    })
+                    .when(!self.remark_editing, |row| {
+                        row.child(div().truncate().font_semibold().child(
+                            if self.remark.read(cx).value().is_empty() {
+                                t(cx, "tools.http.remark")
+                            } else {
+                                self.remark.read(cx).value()
+                            },
+                        ))
+                    })
+                    .child(
+                        Button::new("edit-request-note")
+                            .small()
+                            .ghost()
+                            .icon(if self.remark_editing {
+                                gpui_component::Icon::from(IconName::Check)
+                            } else {
+                                gpui_component::Icon::default().path("icons/note-edit-mode.svg")
+                            })
+                            .tooltip(t(cx, "tools.http.remark"))
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.remark_editing = !this.remark_editing;
+                                if this.remark_editing {
+                                    this.remark.read(cx).focus_handle(cx).focus(window);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(self.environment_button(cx))
+            .child(
+                Button::new("new-request")
+                    .icon(IconName::Plus)
+                    .label(t(cx, "tools.http.new"))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.method = "GET".into();
+                        this.group.clear();
+                        this.saved_target = None;
+                        this.documentation = RequestDocumentation::default();
+                        this.remark_editing = false;
+                        this.remark
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        this.mode = "none".into();
+                        this.url.update(cx, |f, cx| f.set_value("", window, cx));
+                        this.body.update(cx, |f, cx| f.set_value("", window, cx));
+                        this.headers.clear();
+                        this.form.clear();
+                        this.params.clear();
+                        this.cookies.clear();
+                        this.file = None;
+                        this.result = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("save-http-request")
+                    .icon(gpui_component::Icon::default().path("icons/note-save.svg"))
+                    .label(t(cx, "tools.http.save"))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.save_dialog(window, cx))),
+            );
+        let header = div()
+            .v_flex()
+            .w_full()
+            .gap_2()
+            .child(management)
+            .child(header.w_full());
+        let mut request = div().v_flex().w_full().gap_2().pt_2().child(
             div()
                 .h_flex()
                 .gap_2()
@@ -1327,12 +1696,28 @@ impl Render for HttpTool {
                                     this.body
                                         .update(cx, |f, cx| f.set_soft_wrap(true, window, cx));
                                 })),
-                        ),
+                        )
+                        .child(div().flex_1())
+                        .when(!self.body.read(cx).value().is_empty(), |row| {
+                            row.child(
+                                Button::new("clear-http-body")
+                                    .ghost()
+                                    .icon(IconName::CircleX)
+                                    .tooltip(t(cx, "notes.clear_content"))
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.body.update(cx, |input, cx| {
+                                            input.set_value("", window, cx);
+                                        });
+                                    })),
+                            )
+                        }),
                 );
             }
             request = match self.mode.as_str() {
                 "json" | "xml" | "raw" => request.child(
-                    crate::feedback::editable_multiline(&self.body, self.busy, cx)
+                    Input::new(&self.body)
+                        .disabled(self.busy)
                         .w(px((self.request_width - 24.).max(180.)))
                         .h(px((self.request_height - 150.).max(140.))),
                 ),
@@ -1382,14 +1767,16 @@ impl Render for HttpTool {
                 .children(
                     [
                         (0, "tools.http.raw"),
-                        (1, "tools.json"),
+                        (1, "tools.http.json"),
                         (2, "tools.http.xml"),
                         (3, "tools.http.web"),
                         (4, "tools.http.headers"),
                         (5, "tools.http.cookies"),
                         (6, "tools.http.actual"),
+                        (7, "tools.http.documentation"),
                     ]
                     .into_iter()
+                    .filter(|(view, _)| *view != 7 || self.documentation.has_content())
                     .map(|(view, key)| {
                         Button::new(("response-view", view))
                             .ghost()
@@ -1422,7 +1809,20 @@ impl Render for HttpTool {
                         })),
                 ),
         );
-        if matches!(self.view, 4 | 5) {
+        if self.view == 7 {
+            response = response.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.documentation_tree.clone()),
+            );
+        } else if self.view == 6 {
+            if let Some(actual) = &self.sent_snapshot {
+                response = response.child(actual.render(cx));
+            }
+        } else if self.view == 1 {
+            response = response.child(div().flex_1().min_h_0().child(self.json_tree.clone()));
+        } else if matches!(self.view, 4 | 5) {
             response = response.child(Table::new(&self.response_headers));
         } else {
             if self.view == 3 {
@@ -1440,9 +1840,7 @@ impl Render for HttpTool {
                     .scrollable(true),
                 );
             } else {
-                response = response.child(
-                    crate::feedback::editable_multiline(&self.response, false, cx).size_full(),
-                );
+                response = response.child(Input::new(&self.response).disabled(true).size_full());
             }
         }
         let measure_owner = cx.entity().downgrade();
@@ -1467,201 +1865,144 @@ impl Render for HttpTool {
         )
         .absolute()
         .size_full();
-        let content = div().relative().v_flex().size_full().min_h_0().child(
-            v_resizable(("http-layout", cx.entity_id()))
-                .child(
-                    resizable_panel().size(px(420.)).child(
-                        div()
-                            .relative()
-                            .v_flex()
-                            .size_full()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(measure)
-                            .child(header)
-                            .child(
-                                div()
-                                    .id("http-request-scroll")
-                                    .flex_1()
-                                    .min_h_0()
-                                    .w_full()
-                                    .min_w_0()
-                                    .track_scroll(&self.scroll)
-                                    .overflow_y_scroll()
-                                    .child(request),
-                            ),
-                    ),
-                )
-                .child(resizable_panel().child(response)),
-        );
-        let mut history = div()
-            .id("request-history")
+        let content = div()
+            .relative()
             .v_flex()
-            .w_full()
+            .flex_1()
             .h_full()
-            .p_2()
-            .gap_2()
-            .track_scroll(&self.history_scroll)
-            .overflow_y_scroll()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .child(
-                Button::new("new-request")
-                    .icon(IconName::Plus)
-                    .label(t(cx, "tools.http.new"))
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.method = "GET".into();
-                        this.mode = "none".into();
-                        this.url.update(cx, |f, cx| f.set_value("", window, cx));
-                        this.body.update(cx, |f, cx| f.set_value("", window, cx));
-                        this.headers.clear();
-                        this.form.clear();
-                        this.params.clear();
-                        this.cookies.clear();
-                        this.file = None;
-                        this.result = None;
-                        cx.notify();
-                    })),
-            )
-            .child(t(cx, "tools.http.saved"));
-        for (i, saved) in self.saved.iter().enumerate() {
-            history = history.child(
-                Button::new(("saved-request", i))
-                    .ghost()
-                    .label(saved.name.chars().take(27).collect::<String>())
-                    .tooltip(saved.name.clone())
-                    .disabled(self.busy)
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.open_saved(i, window, cx)),
-                    ),
-            );
-        }
-        history = history.child(t(cx, "tools.http.history"));
-        for (i, (method, url, status)) in self.history.iter().enumerate() {
-            let method = method.clone();
-            let url = url.clone();
-            history = history.child(
-                Button::new(("history-request", i))
-                    .ghost()
-                    .label(format!(
-                        "{method} {status} {}",
-                        url.chars().take(22).collect::<String>()
-                    ))
-                    .tooltip(url.clone())
-                    .disabled(self.busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.method = method.clone();
-                        this.url
-                            .update(cx, |f, cx| f.set_value(url.clone(), window, cx));
-                        this.mode = "none".into();
-                        this.result = None;
-                        cx.notify();
-                    })),
-            );
-        }
-        div().size_full().min_h_0().child(
-            h_resizable(("http-history-split", cx.entity_id()))
-                .child(resizable_panel().child(content))
-                .child(
-                    resizable_panel()
-                        .size(px(230.))
-                        .size_range(px(160.)..px(480.))
-                        .child(
+                v_resizable(("http-layout", cx.entity_id()))
+                    .child(
+                        resizable_panel().size(px(420.)).child(
                             div()
+                                .relative()
                                 .v_flex()
                                 .size_full()
+                                .min_w_0()
                                 .min_h_0()
-                                .items_start()
-                                .justify_start()
-                                .child(history.h(px(
-                                    (f32::from(window.viewport_size().height) - 180.).max(300.),
-                                ))),
+                                .child(measure)
+                                .child(header)
+                                .child(
+                                    div()
+                                        .id("http-request-scroll")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .min_w_0()
+                                        .track_scroll(&self.scroll)
+                                        .overflow_y_scroll()
+                                        .child(request),
+                                ),
                         ),
-                ),
-        )
+                    )
+                    .child(resizable_panel().child(response)),
+            );
+        let history = div()
+            .v_flex()
+            .w(px(230.))
+            .h_full()
+            .min_h_0()
+            .flex_shrink_0()
+            .justify_start()
+            .overflow_hidden()
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .p_2()
+            .gap_2()
+            .child(self.history_tabs(cx).flex_shrink_0())
+            .child(
+                div()
+                    .id("request-history")
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .track_scroll(&self.history_scroll)
+                    .overflow_y_scroll()
+                    .child(if self.show_saved {
+                        self.saved_tree(cx)
+                    } else {
+                        self.history_tree(cx)
+                    }),
+            );
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .child(content)
+            .child(history)
     }
 }
 
-fn parse_pairs(text: &str) -> Result<Vec<(String, String)>, ()> {
+fn parse_pairs(text: &str) -> Result<Vec<(String, String, String)>, usize> {
     if text.len() > 4 * 1024 * 1024 {
-        return Err(());
+        return Err(1);
     }
-    if text
+    let lines = text
         .lines()
-        .filter(|l| !l.trim().is_empty())
-        .all(|l| l.contains('='))
-    {
-        return text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| {
-                l.split_once('=')
-                    .map(|(k, v)| (k.trim().into(), v.into()))
-                    .ok_or(())
-            })
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty());
+    if lines.clone().all(|(_, line)| {
+        line.split_once('=')
+            .is_some_and(|(key, _)| !key.contains(','))
+    }) {
+        return lines
             .take(1001)
-            .collect::<Result<Vec<_>, _>>()
-            .and_then(|v| if v.len() > 1000 { Err(()) } else { Ok(v) });
+            .map(|(index, line)| {
+                let (key, value) = line.split_once('=').ok_or(index + 1)?;
+                if index >= 1000 || key.trim().is_empty() {
+                    return Err(index + 1);
+                }
+                Ok((key.trim().into(), "string".into(), value.into()))
+            })
+            .collect();
     }
-    let mut rows = Vec::new();
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
+        .flexible(true)
         .from_reader(text.as_bytes());
-    for row in reader.records() {
-        let row = row.map_err(|_| ())?;
-        if row.len() != 2 || rows.len() >= 1000 {
-            return Err(());
-        }
-        rows.push((row[0].into(), row[1].into()));
-    }
-    Ok(rows)
+    reader
+        .records()
+        .enumerate()
+        .map(|(index, record)| {
+            let record = record.map_err(|error| {
+                error
+                    .position()
+                    .map_or(index + 1, |pos| pos.line() as usize)
+            })?;
+            let line = record
+                .position()
+                .map_or(index + 1, |pos| pos.line() as usize);
+            if index >= 1000 || !matches!(record.len(), 2 | 3) || record[0].trim().is_empty() {
+                return Err(line);
+            }
+            let data_type = if record.len() == 3 {
+                record[1].trim()
+            } else {
+                "string"
+            };
+            if !["string", "number", "boolean", "integer", "array"].contains(&data_type) {
+                return Err(line);
+            }
+            Ok((
+                record[0].into(),
+                data_type.into(),
+                record[record.len() - 1].into(),
+            ))
+        })
+        .collect()
 }
 fn mask_cookie(value: &str) -> String {
     let (pair, attributes) = value.split_once(';').unwrap_or((value, ""));
     let name = pair.split('=').next().unwrap_or("");
     format!("{name}=***;{attributes}")
 }
-fn redacted_request(request: &engine::Request) -> String {
-    let mut url = reqwest::Url::parse(&request.url).ok();
-    if let Some(url) = &mut url {
-        let query = url
-            .query_pairs()
-            .map(|(k, _)| (k.to_string(), "***".to_string()))
-            .collect::<Vec<_>>();
-        url.set_query(None);
-        url.query_pairs_mut().extend_pairs(query);
-    }
-    let headers = request
-        .headers
-        .iter()
-        .map(|(k, v)| {
-            format!(
-                "{k}: {}",
-                if [
-                    "authorization",
-                    "cookie",
-                    "x-api-key",
-                    "proxy-authorization"
-                ]
-                .contains(&k.to_ascii_lowercase().as_str())
-                {
-                    "***"
-                } else {
-                    v
-                }
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "{} {}\n{}\nBody: {} · {} B",
-        request.method,
-        url.map(|u| u.to_string()).unwrap_or_default(),
-        headers,
-        request.mode,
-        request.body.len()
-    )
-}
-
 fn cookie_row(value: &str) -> Vec<Option<String>> {
     let mut parts = value.split(';');
     let name = parts.next().unwrap_or("").split('=').next().unwrap_or("");
@@ -1728,13 +2069,13 @@ mod workbench_tests {
         assert_eq!(
             parse_pairs("a=1\nb=\na=2").unwrap(),
             vec![
-                ("a".into(), "1".into()),
-                ("b".into(), "".into()),
-                ("a".into(), "2".into())
+                ("a".into(), "string".into(), "1".into()),
+                ("b".into(), "string".into(), "".into()),
+                ("a".into(), "string".into(), "2".into())
             ]
         );
         assert_eq!(
-            parse_pairs("a,\"with,comma\"\nb,\"multi\nline\"\n").unwrap()[1].1,
+            parse_pairs("a,\"with,comma\"\nb,\"multi\nline\"\n").unwrap()[1].2,
             "multi\nline"
         );
         assert!(parse_pairs("a,b,c").is_err());
@@ -1749,7 +2090,7 @@ mod workbench_tests {
             mode: "json".into(),
             ..Default::default()
         };
-        let text = redacted_request(&request);
+        let text = ActualRequest::new(&request).copy_text();
         assert!(!text.contains("fixture-token"));
         assert!(!text.contains("fixture-auth"));
         assert!(!text.contains("fixture-body"));
