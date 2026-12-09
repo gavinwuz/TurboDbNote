@@ -225,10 +225,7 @@ impl HttpTool {
                 load_encrypted::<SigningLibrary>("http-signing", SIGN_ID)
             }).await;
             let _ = cx.update(|window, cx| {
-                let library = match library {
-                    Ok(library) => Some(library),
-                    Err(_) => None,
-                };
+                let library = library.ok();
                 window.open_dialog(cx, move |dialog, _, cx| {
                     let (rule, remark, key, target, owner) = (rule.clone(), remark.clone(), key.clone(), target.clone(), owner.clone());
                     let choice_rule = rule.clone();

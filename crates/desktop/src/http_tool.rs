@@ -267,8 +267,8 @@ impl HttpTool {
         let previous = self.saved_target.as_ref();
         self.saved.retain(|s| {
             s.group != entry.group
-                || (!(s.url == entry.url && s.method == entry.method)
-                    && !previous.is_some_and(|(method, url)| *method == s.method && *url == s.url))
+                || !(s.url == entry.url && s.method == entry.method
+                    || previous.is_some_and(|(method, url)| *method == s.method && *url == s.url))
         });
         self.saved_target = Some((entry.method.clone(), entry.url.clone()));
         self.saved.insert(0, entry);
