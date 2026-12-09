@@ -4,6 +4,8 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+## [0.1.22] - 2026-12-09
+
 - Expand the HTTP request workbench with a nested saved-request library, Apifox imports, environment variables, typed bulk editing, request signing, and history grouped by date and endpoint.
 - Show the actual request in a read-only view and support expandable, copyable JSON response previews. Keep the library tabs at the top, reuse the saved group on subsequent saves, and place the request body clear action in its toolbar.
 - Support multiple saved signing keys with remarks in Hash & Signature and the HTTP request tool.
