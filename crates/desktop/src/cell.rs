@@ -35,6 +35,8 @@ mod markdown_split;
 pub(super) mod markdown_tools;
 #[path = "cell_sql_range.rs"]
 mod sql_range;
+#[path = "cell_sticky_toolbar.rs"]
+mod sticky_toolbar;
 
 /// Immutable text storage is captured on the UI thread and materialized by the save worker.
 pub(crate) struct CellSnapshot {
@@ -3445,8 +3447,21 @@ impl Render for CellView {
             return body.child(task).into_any_element();
         }
 
+        let mut toolbar_overlay = None;
         if editing {
-            body = body.child(self.toolbar(window, cx));
+            let toolbar = self.toolbar(window, cx);
+            if (md || sql) && !self.query_only {
+                let toolbar = div()
+                    .v_flex()
+                    .gap_2()
+                    .child(toolbar)
+                    .when(md, |bar| bar.child(self.markdown_toolbar(cx)));
+                let sticky = sticky_toolbar::StickyToolbar::new(toolbar);
+                toolbar_overlay = Some(sticky.overlay(cx.theme().background, cx.theme().border));
+                body = body.child(sticky);
+            } else {
+                body = body.child(toolbar);
+            }
             if sql && matches!(self.assist_context(cx).0, Some(DatabaseKind::Redis)) {
                 body = body.child(
                     div()
@@ -3529,9 +3544,7 @@ impl Render for CellView {
         }
         if editing {
             if md {
-                body = body
-                    .child(self.markdown_toolbar(cx))
-                    .child(self.render_md_split(window, cx));
+                body = body.child(self.render_md_split(window, cx));
             } else {
                 body = body.child(
                     div().key_context("NoteSql").child(
@@ -4156,6 +4169,7 @@ impl Render for CellView {
                     }),
             )
         })
+        .children(toolbar_overlay)
         .into_any_element()
     }
 }

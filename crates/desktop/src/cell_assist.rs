@@ -141,7 +141,6 @@ pub(super) struct SqlCompletion {
     budget: std::rc::Rc<AssistBudget>,
     tables_only: std::cell::Cell<bool>,
     select_allowed: std::cell::Cell<bool>,
-    select_override: std::cell::Cell<Option<bool>>,
     has_tables: std::cell::Cell<bool>,
     expanded_help: std::cell::RefCell<Option<String>>,
     automatic_metadata: std::cell::RefCell<AutomaticMetadata>,
@@ -166,7 +165,6 @@ impl SqlCompletion {
             budget: Default::default(),
             tables_only: Default::default(),
             select_allowed: Default::default(),
-            select_override: Default::default(),
             has_tables: Default::default(),
             expanded_help: Default::default(),
             automatic_metadata: Default::default(),
@@ -236,7 +234,6 @@ impl SqlCompletion {
     }
     pub(super) fn cancel(&self) {
         self.tables_only.set(false);
-        self.select_override.set(None);
         self.has_tables.set(false);
         self.columns_only.set(false);
         self.column_snapshot.borrow_mut().take();
@@ -428,6 +425,31 @@ impl CompletionProvider for SqlCompletion {
                 .h_flex()
                 .justify_center()
                 .child(crate::table_view::column_icon(Some(&column), cx))
+                .into_any_element(),
+        )
+    }
+    fn completion_trailing(&self, item: &CompletionItem, cx: &App) -> Option<AnyElement> {
+        if item.kind != Some(lsp_types::CompletionItemKind::CLASS) {
+            return None;
+        }
+        Some(
+            div()
+                .text_xs()
+                .whitespace_nowrap()
+                .text_color(cx.theme().muted_foreground)
+                .child(t(
+                    cx,
+                    if item
+                        .data
+                        .as_ref()
+                        .and_then(|v| v.get("table_select"))
+                        .is_some_and(|v| v.is_string())
+                    {
+                        "sql_assist.table_row_keys"
+                    } else {
+                        "sql_assist.table_row_name"
+                    },
+                ))
                 .into_any_element(),
         )
     }
@@ -778,7 +800,7 @@ impl CompletionProvider for SqlCompletion {
                             if let Some(disk) = disk {
                                 tables.extend(disk);
                             }
-                            tables.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+                            tables.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)).then_with(||b.comment.len().cmp(&a.comment.len())));
                             tables.dedup_by(|a, b| a.schema == b.schema && a.name == b.name);
                             if publish && let Ok(mut memo) = memo.lock() {
                                 memo.tables.push_back((
@@ -828,8 +850,7 @@ impl CompletionProvider for SqlCompletion {
                             suggestion.signature = table.comment.clone();
                         }
                     }
-                    let allowed = tables_only
-                        && word.as_ref().is_some_and(|word| {
+                    let allowed = word.as_ref().is_some_and(|word| {
                             sql_assist::table_select_allowed(kind, &source, word)
                         });
                     let mut items = completion_items(&text, suggestions, &labels);
@@ -840,8 +861,9 @@ impl CompletionProvider for SqlCompletion {
                         }
                     }
 
-                    if tables_only {
+                    {
                         for item in &mut items {
+                            if item.kind!=Some(lsp_types::CompletionItemKind::CLASS){continue;}
                             if let Some(CompletionTextEdit::Edit(edit)) = &item.text_edit {
                                 let sql = word.as_ref().filter(|_| allowed).and_then(|word| {
                                     sql_assist::table_select_text(
@@ -865,7 +887,7 @@ impl CompletionProvider for SqlCompletion {
                 cell.completion.select_allowed.set(select_allowed);
                 cell.completion
                     .has_tables
-                    .set(tables_only && !items.is_empty());
+                    .set(items.iter().any(|item|item.kind==Some(lsp_types::CompletionItemKind::CLASS)));
             })?;
             let table_missing = missing && !columns_only && (tables_only || manual || table_context);
             let auto_target = if let Some(column) = missing_column.clone() {
@@ -1073,7 +1095,7 @@ impl CompletionProvider for SqlCompletion {
             .as_ref()
             .filter(|v| v.get("table_select").is_some())
         {
-            if !tab || !self.select_allowed.get() || !self.select_override.get().unwrap_or(true) {
+            if tab || !self.select_allowed.get() {
                 return false;
             }
             let Some(sql) = data.get("table_select").and_then(|v| v.as_str()) else {
@@ -1118,64 +1140,27 @@ impl CompletionProvider for SqlCompletion {
         self.completion_selected(item, window, cx)
     }
     fn completion_footer(&self, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
-        if !self.tables_only.get() || !self.has_tables.get() {
+        if !self.has_tables.get() {
             return None;
         }
-        let allowed = self.select_allowed.get();
-        let selected = allowed && self.select_override.get().unwrap_or(true);
-        let mut row = div()
-            .h_flex()
-            .items_center()
-            .gap_1()
-            .text_xs()
-            .child("Tab:");
-        for (sql, key) in [
-            (false, "sql_assist.insert_name"),
-            (true, "sql_assist.insert_select"),
-        ] {
-            let owner = self.owner.clone();
-            row = row.child(
-                Button::new(if sql {
-                    "completion-select"
-                } else {
-                    "completion-name"
-                })
-                .ghost()
-                .xsmall()
-                .label(t(cx, key))
-                .selected(selected == sql)
-                .disabled(sql && !allowed)
-                .tooltip(t(
+        Some(
+            div()
+                .h_flex()
+                .gap_2()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(t(
                     cx,
-                    if sql && !allowed {
-                        "sql_assist.select_unavailable"
+                    if self.select_allowed.get() {
+                        "sql_assist.table_keys"
                     } else {
-                        "sql_assist.tab_mode"
+                        "sql_assist.table_keys_name"
                     },
                 ))
-                .on_click(move |_, window, cx| {
-                    let owner = owner.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = owner.update(cx, |cell, cx| {
-                            cell.completion.select_override.set(Some(sql));
-                            cell.editor.update(cx, |input, cx| {
-                                input.focus(window, cx);
-                                input.refresh_completion_menu(cx);
-                            });
-                        });
-                    });
-                }),
-            );
-        }
-        Some(
-            row.child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t(cx, "sql_assist.enter_name")),
-            )
-            .into_any_element(),
+                .into_any_element(),
         )
     }
+
     fn completion_selected(
         &self,
         item: &CompletionItem,
@@ -1294,6 +1279,8 @@ fn completion_items(
                     .chars()
                     .take(240)
                     .collect()
+            } else if s.kind == SuggestionKind::Table {
+                String::new()
             } else {
                 labels[category].clone()
             };
@@ -1314,8 +1301,13 @@ fn completion_items(
                 Some(Documentation::String(doc))
             };
             CompletionItem {
-                label: s.label.clone(),
+                label: if s.kind == SuggestionKind::Query {
+                    s.insert.trim_end_matches(';').to_owned()
+                } else {
+                    s.label.clone()
+                },
                 kind: match s.kind {
+                    SuggestionKind::Table => Some(lsp_types::CompletionItemKind::CLASS),
                     SuggestionKind::Column => Some(lsp_types::CompletionItemKind::FIELD),
                     SuggestionKind::Function => Some(lsp_types::CompletionItemKind::FUNCTION),
                     SuggestionKind::Keyword => Some(lsp_types::CompletionItemKind::KEYWORD),

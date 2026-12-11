@@ -170,7 +170,8 @@ impl RenderOnce for CompletionMenuItem {
                     .when_some(self.column_width, |this, width| {
                         this.w(width.name).whitespace_nowrap()
                     })
-                    .when(self.column_width.is_none(), |this| {
+                    .when(item.kind==Some(lsp_types::CompletionItemKind::CLASS),|this|this.w(px(190.)).overflow_hidden().text_ellipsis())
+                    .when(self.column_width.is_none() && item.kind!=Some(lsp_types::CompletionItemKind::CLASS), |this| {
                         this.max_w(px(280.)).overflow_hidden().text_ellipsis()
                     })
                     .child(StyledText::new(item.label.clone()).with_highlights(highlights)),
@@ -200,7 +201,7 @@ impl RenderOnce for CompletionMenuItem {
                 self.column_width.is_none() && item.detail.is_some(),
                 |this| {
                     this.child(
-                        div().min_w_0().overflow_hidden().text_ellipsis().child(
+                        div().min_w_0().when(item.kind==Some(lsp_types::CompletionItemKind::CLASS),|d|d.w(px(150.)).flex_shrink_0()).overflow_hidden().text_ellipsis().child(
                             Label::new(item.detail.as_deref().unwrap_or("").to_string())
                                 .text_color(cx.theme().muted_foreground)
                                 .when(deprecated, |this| this.line_through()),
@@ -234,6 +235,7 @@ impl ListDelegate for ContextMenuDelegate {
             .then_some(self.column_width)
             .flatten();
         row.icon = self.provider.completion_leading(item, cx);
+        if self.selected_ix==ix.row {if let Some(trailing)=self.provider.completion_trailing(item,cx){row.children.push(div().flex_1().into_any_element());row.children.push(trailing);}}
         Some(row)
     }
 
@@ -588,11 +590,12 @@ impl Render for CompletionMenu {
             .max()
             .unwrap_or(0)
             .min(72);
+        let has_tables=self.list.read(cx).delegate().items.iter().any(|item|item.kind==Some(lsp_types::CompletionItemKind::CLASS));
         let menu_width = column_width
             .map(|widths| (widths.content_width() + px(10.)).max(px(420.)))
             .unwrap_or_else(|| {
-                px((content_width as f32 * 7.5 + 32.).max(if footer.is_some() {
-                    320.
+                px((content_width as f32 * 7.5 + 32.).max(if footer.is_some() || has_tables {
+                    520.
                 } else {
                     200.
                 }))

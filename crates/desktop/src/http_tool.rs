@@ -13,6 +13,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use turbodbn_services::http_tool as engine;
+#[path = "http_bulk.rs"]
+pub(crate) mod bulk;
 #[path = "http_extras.rs"]
 pub(crate) mod extras;
 use crate::utilities::json_tree::JsonTree;
@@ -925,115 +927,6 @@ impl HttpTool {
         })
         .detach();
     }
-    fn bulk_edit(&mut self, kind: usize, window: &mut Window, cx: &mut Context<Self>) {
-        use gpui_component::WindowExt;
-        let pairs = match kind {
-            0 => &self.params,
-            1 => &self.headers,
-            3 => &self.cookies,
-            _ => &self.form,
-        };
-        let rows = pairs.iter().filter(|pair| {
-            pair.enabled && pair.file.is_none() && !pair.key.read(cx).value().is_empty()
-        });
-        let mut writer = csv::Writer::from_writer(Vec::new());
-        for pair in rows {
-            let _ = writer.write_record([
-                pair.key.read(cx).value().as_ref(),
-                pair.data_type.as_str(),
-                pair.value.read(cx).value().as_ref(),
-            ]);
-        }
-        let text = String::from_utf8(writer.into_inner().unwrap_or_default()).unwrap_or_default();
-        let field = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
-                .default_value(text)
-        });
-        let owner = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let field = field.clone();
-            let owner = owner.clone();
-            dialog
-                .title(t(cx, "tools.http.bulk"))
-                .w(px(650.))
-                .child(t(cx, "tools.http.bulk_hint"))
-                .child(crate::feedback::editable_multiline(&field, false, cx).h(px(300.)))
-                .footer(move |_, _, _, cx| {
-                    let field = field.clone();
-                    let owner = owner.clone();
-                    vec![
-                        crate::feedback::footer_actions()
-                            .child(crate::feedback::close_button(cx))
-                            .child(
-                                Button::new("apply-bulk-pairs")
-                                    .primary()
-                                    .label(t(cx, "feedback.confirm"))
-                                    .on_click(move |_, window, cx| {
-                                        match parse_pairs(field.read(cx).value().as_ref()) {
-                                            Ok(rows) => {
-                                                let preview = rows
-                                                    .iter()
-                                                    .take(50)
-                                                    .map(|(name, kind, _)| {
-                                                        format!("{name}  ·  {kind}")
-                                                    })
-                                                    .collect::<Vec<_>>()
-                                                    .join("\n");
-                                                let owner = owner.clone();
-                                                crate::feedback::confirm_preview(
-                                                    t(cx, "tools.http.bulk"),
-                                                    preview,
-                                                    window,
-                                                    cx,
-                                                    move |window, cx| {
-                                                        let _ = owner.update(cx, |this, cx| {
-                                                            let rows = rows
-                                                                .iter()
-                                                                .cloned()
-                                                                .map(|(k, data_type, v)| {
-                                                                    let mut pair = this.pair(
-                                                                        k, v, kind, window, cx,
-                                                                    );
-                                                                    pair.data_type = data_type;
-                                                                    pair
-                                                                })
-                                                                .collect();
-                                                            match kind {
-                                                                0 => {
-                                                                    this.params = rows;
-                                                                    this.sync_url(window, cx);
-                                                                }
-                                                                1 => this.headers = rows,
-                                                                3 => this.cookies = rows,
-                                                                _ => {
-                                                                    this.form.retain(|pair| {
-                                                                        pair.file.is_some()
-                                                                    });
-                                                                    this.form.extend(rows);
-                                                                }
-                                                            }
-                                                            cx.notify();
-                                                        });
-                                                    },
-                                                );
-                                            }
-                                            Err(line) => crate::feedback::error(
-                                                crate::locale::tr(
-                                                    cx,
-                                                    "tools.http.bulk_row",
-                                                    &[("line", &line.to_string())],
-                                                ),
-                                                cx,
-                                            ),
-                                        }
-                                    }),
-                            )
-                            .into_any_element(),
-                    ]
-                })
-        });
-    }
     fn pairs(&self, kind: usize, cx: &mut Context<Self>) -> AnyElement {
         let pairs = match kind {
             0 => &self.params,
@@ -1940,6 +1833,17 @@ impl Render for HttpTool {
     }
 }
 
+fn csv_column(mut i: usize) -> String {
+    let mut s = String::new();
+    loop {
+        s.insert(0, (b'A' + (i % 26) as u8) as char);
+        if i < 26 {
+            break;
+        }
+        i = i / 26 - 1;
+    }
+    s
+}
 fn parse_pairs(text: &str) -> Result<Vec<(String, String, String)>, usize> {
     if text.len() > 4 * 1024 * 1024 {
         return Err(1);

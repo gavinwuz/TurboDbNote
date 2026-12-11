@@ -10,8 +10,16 @@ use gpui_component::{
 };
 use std::sync::Arc;
 use turbodbn_services::utilities as engine;
+#[path = "crypto_tool.rs"]
+mod crypto_tool;
+#[path = "sign_parameter_ui.rs"]
+mod sign_parameter_ui;
+#[path = "signing_profiles.rs"]
+mod signing_profiles;
+const SIGN_TOOL: usize = 13;
 #[path = "text_tool.rs"]
 mod text_tool;
+const CRYPTO_TOOL: usize = 12;
 const TEXT_TOOL: usize = 9;
 const PASSWORD_TOOL: usize = 10;
 const ID_TOOL: usize = 11;
@@ -21,6 +29,21 @@ pub(crate) mod generator_tools;
 pub(super) mod json_tree;
 use json_tree::JsonPreview;
 
+pub(super) fn save_tool_wrap(index: usize, enabled: bool, cx: &mut App) {
+    let mut prefs = cx.global::<crate::preferences::Preferences>().clone();
+    prefs.tool_wrap[index] = enabled;
+    cx.set_global(prefs.clone());
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move { prefs.save() })
+            .await;
+        if result.is_err() {
+            let _ = cx.update(|cx| crate::feedback::error(t(cx, "tools.wrap_save_error"), cx));
+        }
+    })
+    .detach();
+}
 fn key_slot(signing: bool) -> (&'static str, &'static str, uuid::Uuid) {
     if signing {
         (
@@ -63,7 +86,7 @@ pub fn selection_menu(mut menu: PopupMenu, input: Entity<InputState>, cx: &App) 
     }
     menu
 }
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 14] = [
     "tools.compare",
     "tools.jwt",
     "tools.timestamp",
@@ -76,6 +99,8 @@ const KEYS: [&str; 12] = [
     "tools.text_processing",
     "tools.password_tool",
     "tools.id_tool",
+    "tools.crypto.title",
+    "tools.sign_tab",
 ];
 pub fn card(cx: &App) -> Div {
     div()
@@ -109,7 +134,15 @@ pub struct Tools {
     text: Entity<text_tool::TextTool>,
     passwords: Entity<generator_tools::Generator>,
     ids: Entity<generator_tools::Generator>,
-    signing: bool,
+    crypto: Entity<crypto_tool::CryptoTool>,
+    sign_source: &'static str,
+    sign_params: Vec<sign_parameter_ui::Row>,
+    sign_extracted: Option<(String, String)>,
+    sign_parameter_scroll: ScrollHandle,
+    sign_parameter_width: f32,
+    sign_parameter_height: f32,
+    sign_parameters_dirty: bool,
+    sign_profiles: signing_profiles::State,
     sign_url: Entity<InputState>,
     sign_rule: Entity<InputState>,
     sign_key: Entity<InputState>,
@@ -131,7 +164,9 @@ pub struct Tools {
     json_input: Entity<InputState>,
     json_tree: Entity<json_tree::JsonTree>,
     json_indent: &'static str,
-    json_sorted: bool,
+    format_input: &'static str,
+    format_kind: &'static str,
+    format_order: i8,
     json_output_visible: bool,
     task: Option<Task<()>>,
     sequence: u64,
@@ -157,16 +192,25 @@ impl Tools {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
-        let right = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let input = cx.new(|cx| InputState::new(window, cx).multi_line(true).soft_wrap(true));
+        let right = cx.new(|cx| InputState::new(window, cx).multi_line(true).soft_wrap(true));
         let key = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
                 .placeholder(t(cx, "tools.secret"))
         });
-        let output = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let output = cx.new(|cx| InputState::new(window, cx).multi_line(true).soft_wrap(true));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "tools.search")));
-        let json_input = cx.new(|cx| InputState::new(window, cx).code_editor("json"));
+        let json_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .code_editor("json")
+                .soft_wrap(true)
+        });
+        let wrapping = cx.global::<crate::preferences::Preferences>().tool_wrap;
+        for field in [&input, &right] {
+            field.update(cx, |state, cx| state.set_soft_wrap(wrapping[0], window, cx));
+        }
+        json_input.update(cx, |state, cx| state.set_soft_wrap(wrapping[2], window, cx));
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&input, |this, field, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -224,7 +268,7 @@ impl Tools {
                 })
             });
         }
-        let sign_url = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let sign_url = cx.new(|cx| InputState::new(window, cx).multi_line(true).soft_wrap(true));
         let sign_rule = cx
             .new(|cx| InputState::new(window, cx).placeholder("MD5(GameType+ServerID+{signKey})"));
         let sign_key = cx.new(|cx| {
@@ -257,7 +301,14 @@ impl Tools {
             text: cx.new(|cx| text_tool::TextTool::new(window, cx)),
             passwords: cx.new(|cx| generator_tools::Generator::new(true, window, cx)),
             ids: cx.new(|cx| generator_tools::Generator::new(false, window, cx)),
-            signing: false,
+            sign_source: "URL",
+            sign_params: vec![],
+            sign_extracted: None,
+            sign_parameter_scroll: ScrollHandle::new(),
+            sign_parameter_width: 800.,
+            sign_parameter_height: 300.,
+            sign_parameters_dirty: false,
+            sign_profiles: signing_profiles::State::new(window, cx),
             sign_url,
             sign_rule,
             sign_key,
@@ -265,6 +316,7 @@ impl Tools {
             sign_status: None,
             sign_comparison: None,
             time: cx.new(|cx| crate::time_tool::TimeTool::new(window, cx)),
+            crypto: cx.new(|cx| crypto_tool::CryptoTool::new(window, cx)),
             kind: 0,
             input,
             right,
@@ -279,7 +331,9 @@ impl Tools {
             json_input,
             json_tree: cx.new(json_tree::JsonTree::new),
             json_indent: "    ",
-            json_sorted: false,
+            format_input: "Auto",
+            format_kind: "Auto",
+            format_order: 0,
             json_output_visible: true,
             task: None,
             sequence: 0,
@@ -301,7 +355,7 @@ impl Tools {
         }
     }
     pub fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        let kind = index.min(ID_TOOL);
+        let kind = index.min(SIGN_TOOL);
         if self.kind != kind {
             self.pasted_image = None;
         }
@@ -326,7 +380,10 @@ impl Tools {
         self.schedule(cx);
     }
     fn schedule(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.kind, 2 | 8 | TEXT_TOOL | PASSWORD_TOOL | ID_TOOL) {
+        if matches!(
+            self.kind,
+            2 | 8 | TEXT_TOOL | PASSWORD_TOOL | ID_TOOL | CRYPTO_TOOL | SIGN_TOOL
+        ) {
             if self.kind == 8 {
                 self.http.update(cx, |http, cx| http.load_saved(cx));
             }
@@ -346,7 +403,9 @@ impl Tools {
         };
         let input = input.read(cx).value().to_string();
         let json_indent = self.json_indent;
-        let json_sorted = self.json_sorted;
+        let format_kind = self.format_kind;
+        let format_input = self.format_input;
+        let format_order = self.format_order;
         let json_theme = cx.theme().highlight_theme.clone();
         let hash_mode = self.hash_mode;
         let hash_encoding = if self.hash_base64 {
@@ -424,18 +483,14 @@ impl Tools {
                             .collect::<Result<Vec<_>, _>>()
                             .map(|hashes| (output(String::new()), diff, hashes, None)),
                         "json" => {
-                            let indent = if json_indent.is_empty() {
-                                "  "
-                            } else {
-                                json_indent
-                            };
-                            let pretty = engine::format_json(&input, indent, json_sorted)?;
-                            let preview = JsonPreview::new(&pretty, &json_theme);
-                            let text = if json_indent.is_empty() {
-                                engine::format_json(&input, "", json_sorted)?
-                            } else {
-                                pretty
-                            };
+                            let text = engine::convert_document(
+                                &input,
+                                format_input,
+                                format_kind,
+                                json_indent,
+                                format_order,
+                            )?;
+                            let preview = JsonPreview::new(&text, &json_theme);
                             Ok((output(text), diff, vec![], Some(preview)))
                         }
                         _ => engine::run(kind, &input, &right, &option, &key)
@@ -848,10 +903,17 @@ impl Tools {
                                         .small()
                                         .ghost()
                                         .icon(IconName::CircleX)
+                                        .label(t(cx, "tools.clear"))
                                         .tooltip(t(cx, "notes.clear_content"))
                                         .on_click(move |_, window, cx| {
                                             clear.update(cx, |input, cx| {
-                                                input.set_value("", window, cx)
+                                                let end = input.value().encode_utf16().count();
+                                                input.replace_text_in_range(
+                                                    Some(0..end),
+                                                    "",
+                                                    window,
+                                                    cx,
+                                                )
                                             });
                                         }),
                                 )
@@ -861,12 +923,33 @@ impl Tools {
             .child(
                 div().flex_1().min_h_0().w_full().child(
                     Input::new(field)
+                        .cleanable(false)
+                        .cleanable(false)
                         .size_full()
                         .font_family(cx.theme().mono_font_family.clone()),
                 ),
             )
     }
 
+    fn wrap_control(&self, index: usize, cx: &Context<Self>) -> impl IntoElement {
+        let enabled = cx.global::<crate::preferences::Preferences>().tool_wrap[index];
+        div().h_flex().gap_2().child(t(cx, "tools.wrap")).child(
+            gpui_component::switch::Switch::new(("tool-wrap", index))
+                .checked(enabled)
+                .on_click(cx.listener(move |this, checked, window, cx| {
+                    save_tool_wrap(index, *checked, cx);
+                    if index == 0 {
+                        for field in [&this.input, &this.right] {
+                            field.update(cx, |state, cx| state.set_soft_wrap(*checked, window, cx));
+                        }
+                    } else {
+                        this.json_input
+                            .update(cx, |state, cx| state.set_soft_wrap(*checked, window, cx));
+                    }
+                    cx.notify();
+                })),
+        )
+    }
     fn render_compare(&self, cx: &mut Context<Self>) -> Div {
         use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
 
@@ -889,6 +972,7 @@ impl Tools {
                         div()
                             .h_flex()
                             .gap_1()
+                            .child(self.wrap_control(0, cx))
                             .child(
                                 Button::new("diff-inline")
                                     .small()
@@ -1059,19 +1143,31 @@ impl Tools {
                         .text_color(color)
                         .when(changed && number.is_some(), |sign| sign.child(marker)),
                 )
-                .child(div().flex_1().min_w_0().pr_2().overflow_hidden().child(
-                    StyledText::new(text.clone()).with_highlights(spans.iter().cloned().map(
-                        |range| {
-                            (
-                                range,
-                                HighlightStyle {
-                                    background_color: Some(color.opacity(0.30)),
-                                    ..Default::default()
-                                },
-                            )
-                        },
-                    )),
-                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .pr_2()
+                        .when(
+                            cx.global::<crate::preferences::Preferences>().tool_wrap[0],
+                            |d| d.whitespace_normal(),
+                        )
+                        .when(
+                            !cx.global::<crate::preferences::Preferences>().tool_wrap[0],
+                            |d| d.whitespace_nowrap(),
+                        )
+                        .child(StyledText::new(text.clone()).with_highlights(
+                            spans.iter().cloned().map(|range| {
+                                (
+                                    range,
+                                    HighlightStyle {
+                                        background_color: Some(color.opacity(0.30)),
+                                        ..Default::default()
+                                    },
+                                )
+                            }),
+                        )),
+                )
         };
         let row = div()
             .w_full()
@@ -1239,10 +1335,7 @@ impl Tools {
     }
 
     fn render_json(&self, cx: &mut Context<Self>) -> Div {
-        use gpui_component::{
-            resizable::{h_resizable, resizable_panel},
-            switch::Switch,
-        };
+        use gpui_component::resizable::{h_resizable, resizable_panel};
 
         let indentation = [
             ("tools.json_indent_2", "  "),
@@ -1359,24 +1452,60 @@ impl Tools {
             .gap_2()
             .p_3()
             .child(
-                tool_setting(t(cx, "tools.json_indent"), cx).child(Self::setting_menu(
-                    "json-indentation",
-                    current,
-                    indentation,
-                    |this, indent| this.json_indent = indent,
-                    cx,
-                )),
-            )
-            .child(
-                tool_setting(t(cx, "tools.json_sort"), cx).child(
-                    Switch::new("json-sort")
-                        .small()
-                        .checked(self.json_sorted)
-                        .on_click(cx.listener(|this, checked, _, cx| {
-                            this.json_sorted = *checked;
-                            this.schedule(cx);
-                        })),
-                ),
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(Self::setting_menu(
+                        "format-input",
+                        if self.format_input == "Auto"
+                            && self.json_input.read(cx).value().trim().is_empty()
+                        {
+                            "JSON"
+                        } else {
+                            self.format_input
+                        },
+                        engine::FORMATS.map(|f| (f, f)),
+                        |this, f| this.format_input = f,
+                        cx,
+                    ))
+                    .child("→")
+                    .child(Self::setting_menu(
+                        "format-output",
+                        if self.format_kind == "Auto"
+                            && self.json_input.read(cx).value().trim().is_empty()
+                        {
+                            "JSON"
+                        } else {
+                            self.format_kind
+                        },
+                        engine::FORMATS.map(|f| (f, f)),
+                        |this, f| this.format_kind = f,
+                        cx,
+                    ))
+                    .child(self.wrap_control(2, cx))
+                    .child(div().flex_1())
+                    .child(Self::setting_menu(
+                        "json-indentation",
+                        current,
+                        indentation,
+                        |this, indent| this.json_indent = indent,
+                        cx,
+                    ))
+                    .child(Self::setting_menu(
+                        "format-order",
+                        match self.format_order {
+                            1 => "tools.sort_asc",
+                            -1 => "tools.sort_desc",
+                            _ => "tools.sort_source",
+                        },
+                        [
+                            ("tools.sort_source", 0),
+                            ("tools.sort_asc", 1),
+                            ("tools.sort_desc", -1),
+                        ],
+                        |this, order| this.format_order = order,
+                        cx,
+                    )),
             )
             .children(self.tool_status(cx))
             .child(div().flex_1().min_h_0().child(if visible {
@@ -1399,16 +1528,18 @@ impl Tools {
         let owner = cx.entity().downgrade();
         Button::new(id)
             .small()
-            .label(t(cx, current))
+            .label(format_choice_label(current, cx))
             .dropdown_menu(move |mut menu, _, cx| {
                 for (label, value) in choices {
                     let owner = owner.clone();
-                    menu = menu.item(PopupMenuItem::new(t(cx, label)).on_click(move |_, _, cx| {
-                        let _ = owner.update(cx, |this, cx| {
-                            set(this, value);
-                            this.schedule(cx);
-                        });
-                    }));
+                    menu = menu.item(PopupMenuItem::new(format_choice_label(label, cx)).on_click(
+                        move |_, _, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                set(this, value);
+                                this.schedule(cx);
+                            });
+                        },
+                    ));
                 }
                 menu
             })
@@ -1576,8 +1707,9 @@ impl Tools {
             )
     }
 
-    fn render_content(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.kind {
+            CRYPTO_TOOL => return self.crypto.clone().into_any_element(),
             TEXT_TOOL => return self.text.clone().into_any_element(),
             PASSWORD_TOOL => return self.passwords.clone().into_any_element(),
             ID_TOOL => return self.ids.clone().into_any_element(),
@@ -1603,33 +1735,18 @@ impl Tools {
                     .child(self.time.clone())
                     .into_any_element();
             }
-            3 => {
+            3 => return self.render_hash(cx).into_any_element(),
+            SIGN_TOOL => {
                 return div()
                     .v_flex()
                     .size_full()
                     .min_h_0()
                     .child(
-                        div().h_flex().px_3().pt_2().gap_2().children(
-                            [(false, "tools.hash_digest"), (true, "tools.sign_tab")]
-                                .into_iter()
-                                .map(|(signing, label)| {
-                                    Button::new(("hash-sign-mode", usize::from(signing)))
-                                        .small()
-                                        .ghost()
-                                        .label(t(cx, label))
-                                        .selected(self.signing == signing)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.signing = signing;
-                                            cx.notify();
-                                        }))
-                                }),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.render_signing(window, cx)),
                     )
-                    .child(div().flex_1().min_h_0().child(if self.signing {
-                        self.render_signing(cx).into_any_element()
-                    } else {
-                        self.render_hash(cx).into_any_element()
-                    }))
                     .into_any_element();
             }
             4 => return self.render_json(cx).into_any_element(),
@@ -1686,6 +1803,18 @@ impl Tools {
                             }),
                     )
                 })
+                .when(matches!(self.kind, 6 | 7), |bar| {
+                    bar.child(
+                        Button::new("save-tool-image")
+                            .ghost()
+                            .icon(IconName::ArrowDown)
+                            .label(t(cx, "tools.save_image"))
+                            .disabled(self.image_bytes.is_none())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_image(window, cx)),
+                            ),
+                    )
+                })
                 .child(
                     Button::new("tool-now")
                         .ghost()
@@ -1695,13 +1824,6 @@ impl Tools {
                 ),
         );
         if matches!(self.kind, 6 | 7) {
-            body = body.child(
-                Button::new("save-tool-image")
-                    .ghost()
-                    .label(t(cx, "tools.save_image"))
-                    .disabled(self.image_bytes.is_none())
-                    .on_click(cx.listener(|this, _, window, cx| this.save_image(window, cx))),
-            );
             body = body.child(
                 div()
                     .h_flex()
@@ -1851,7 +1973,11 @@ pub struct ToolHandle(pub Entity<Tools>);
 impl Global for ToolHandle {}
 
 fn show_json_selection(value: String, window: &mut Window, cx: &mut App) {
-    let field = cx.new(|cx| InputState::new(window, cx).code_editor("json"));
+    let field = cx.new(|cx| {
+        InputState::new(window, cx)
+            .code_editor("json")
+            .soft_wrap(true)
+    });
     field.update(cx, |state, cx| state.set_value(value, window, cx));
     window.open_dialog(cx, move |dialog, _, cx| {
         dialog
@@ -1887,6 +2013,13 @@ pub(super) fn copy_tool_text(text: String, cx: &mut App) {
     crate::feedback::success(t(cx, "tools.copied"), cx);
 }
 
+fn format_choice_label(value: &str, cx: &App) -> SharedString {
+    match value {
+        "JSON" | "SQL" | "YAML" | "XML" | "HTML" | "TOML" | "INI" => value.to_owned().into(),
+        "Auto" => t(cx, "tools.format_auto"),
+        _ => t(cx, value),
+    }
+}
 fn option_label(value: &str, cx: &App) -> SharedString {
     match value {
         "auto" => t(cx, "tools.auto"),
@@ -1908,10 +2041,24 @@ fn option_label(value: &str, cx: &App) -> SharedString {
 }
 
 fn tool_entries() -> impl Iterator<Item = (usize, &'static str)> {
-    std::iter::once(TEXT_TOOL)
-        .chain(0..TEXT_TOOL)
-        .chain(PASSWORD_TOOL..=ID_TOOL)
-        .map(|index| (index, KEYS[index]))
+    [
+        TEXT_TOOL,
+        4,
+        0,
+        1,
+        2,
+        SIGN_TOOL,
+        3,
+        CRYPTO_TOOL,
+        5,
+        6,
+        7,
+        8,
+        PASSWORD_TOOL,
+        ID_TOOL,
+    ]
+    .into_iter()
+    .map(|index| (index, KEYS[index]))
 }
 
 fn failure(key: &str, cx: &mut App) {
@@ -1980,6 +2127,8 @@ impl Render for ToolDirectory {
                                         "text url 字符串 文本 编码 解码 转义 命名 拆分 合并",
                                         "password random 密码 随机",
                                         "uuid objectid mongo 唯一编号",
+                                        "aes des crypto encrypt decrypt 加密 解密 密钥",
+                                        "url sign 签名 post 参数 提取",
                                     ][*i]
                                         .contains(&filter)
                             })

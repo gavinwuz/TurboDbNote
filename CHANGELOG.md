@@ -4,6 +4,12 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+- Verified locally with 564 passing workspace tests (one ignored); correct shared directory-cache identity so table comments refresh without breaking cross-category search coverage.
+- Add local AES/DES utilities with encrypted named parameter profiles, date-grouped adjustable sidebars and confirmed replacement/deletion. Separate URL Signing from Hashing and support typed URL/JSON/form/multipart/CSV extraction, shared HTTP-style CSV column mapping and synchronized source/table updates; preserve existing rows on empty or invalid input and avoid repeated-extraction entity teardown.
+- Expand text conversion and formatting with Base64/HTML entities, JSON compaction, TOML/INI and explicit input/output formats. Add independent wrapping preferences and reorganize tool navigation. Improve image URL preview and ordinary-URL QR generation.
+- Unify SQL table completion into one row per table with comments and action hints, Tab name insertion and context-guarded Enter SELECT generation using underscore/camel-case aliases. Read table comments into refreshed directory caches instead of retaining name-only snapshots.
+- Keep SQL cell controls visible and preserve statement/result boundaries and query metadata across multiline and batch workflows. Validation uses isolated fixtures; real business servers and physical multi-monitor behavior are not claimed as verified.
+
 ## [0.1.22] - 2026-12-09
 
 - Expand the HTTP request workbench with a nested saved-request library, Apifox imports, environment variables, typed bulk editing, request signing, and history grouped by date and endpoint.

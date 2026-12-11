@@ -285,10 +285,48 @@ impl Tools {
     }
 
     fn calculate_signature(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self.sign_url.read(cx).value();
+        if self.sign_extracted.as_ref().is_some_and(|(source, input)| {
+            source != self.sign_source || input != self.sign_url.read(cx).value().as_ref()
+        }) {
+            self.sign_status = None;
+            self.sign_comparison = None;
+            self.sign_output
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+            return;
+        }
+        let fields = if self.sign_extracted.is_some() {
+            self.selected_sign_parameters(cx)
+        } else {
+            match turbodbn_services::utilities::sign_parameters::extract(
+                self.sign_source,
+                &self.sign_url.read(cx).value(),
+            ) {
+                Ok(rows) => rows,
+                Err(_) => {
+                    self.sign_status = Some(t(cx, "tools.sign_extract.invalid"));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        if fields.iter().any(|p| p.kind == "file") {
+            self.sign_status = Some(t(cx, "tools.sign_extract.file_readonly"));
+            self.sign_output
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+            return;
+        }
         let rule = self.sign_rule.read(cx).value();
         let key = self.sign_key.read(cx).value();
-        let result = generate::sign_url(&url, &rule, &key);
+        let result = generate::sign_fields(
+            fields
+                .into_iter()
+                .filter(|p| p.kind != "file")
+                .map(|p| (p.name, p.value)),
+            &rule,
+            &key,
+        );
         self.sign_status = result.as_ref().err().map(|error| sign_error(error, cx));
         let digest = result.map(|signature| {
             self.sign_comparison = Some(signature.comparison);
@@ -303,31 +341,75 @@ impl Tools {
         cx.notify();
     }
 
-    pub(super) fn render_signing(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_signing(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let output = self.sign_output.clone();
-        let parameters =
-            generate::parameter_names(&self.sign_url.read(cx).value()).unwrap_or_default();
+        let parameters = if self.sign_extracted.is_some() {
+            self.selected_sign_parameters(cx)
+                .into_iter()
+                .filter(|p| p.kind != "file")
+                .map(|p| p.name)
+                .collect()
+        } else {
+            generate::parameter_names(&self.sign_url.read(cx).value()).unwrap_or_default()
+        };
         let owner = cx.entity().downgrade();
-        div()
-            .id("signing-tool")
+        let (parameter_toolbar, parameter_table) = self.sign_parameter_ui(cx);
+        let source_label = match self.sign_source {
+            "URL" => "tools.sign_extract.url_input",
+            "JSON" => "tools.sign_extract.json_input",
+            "Form-data" => "tools.sign_extract.multipart_input",
+            "x-www-form-urlencoded" => "tools.sign_extract.form_input",
+            _ => "tools.sign_extract.csv_input",
+        };
+        use gpui_component::resizable::{h_resizable, resizable_panel};
+        let left = div()
             .v_flex()
-            .flex_1()
+            .size_full()
             .min_h_0()
+            .min_w_0()
             .gap_2()
             .p_3()
-            .overflow_y_scroll()
+            .child(parameter_toolbar)
             .child(
                 div()
-                    .h(px(130.))
+                    .h(px(128.))
+                    .w_full()
                     .flex_shrink_0()
                     .child(Self::render_tool_editor(
                         &self.sign_url,
                         6,
-                        "tools.sign_url",
+                        source_label,
                         None,
                         cx,
                     )),
             )
+            .child(
+                div()
+                    .h_flex()
+                    .justify_between()
+                    .child(t(cx, "tools.sign_extract.parameters"))
+                    .child(
+                        Button::new("extract-sign-parameters")
+                            .small()
+                            .icon(IconName::ArrowDown)
+                            .label(t(cx, "tools.sign_extract.extract"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.extract_sign_parameters(window, cx)
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(parameter_table));
+        let right = div()
+            .id("signing-rule-pane")
+            .v_flex()
+            .size_full()
+            .min_w_0()
+            .gap_2()
+            .p_3()
             .child(
                 div()
                     .h_flex()
@@ -377,62 +459,17 @@ impl Tools {
             .child(Input::new(&self.sign_rule).cleanable(true).w_full())
             .child(
                 div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("MD5(GameType+ServerID+areaid+UserName+ticket+UserData+{signKey})"),
-            )
-            .child(
-                div()
                     .h_flex()
                     .gap_2()
                     .flex_wrap()
-                    .child(Input::new(&self.sign_key).cleanable(true).w(px(240.)))
-                    .child(
-                        Button::new("use-named-signing-key")
-                            .small()
-                            .ghost()
-                            .label(t(cx, "tools.http.sign_keys"))
-                            .on_click({
-                                let field = self.sign_key.clone();
-                                move |_, window, cx| {
-                                    crate::http_tool::extras::select_signing_key(
-                                        field.clone(),
-                                        window,
-                                        cx,
-                                    )
-                                }
-                            }),
-                    )
-                    .child(
-                        Button::new("save-signing-key")
-                            .small()
-                            .ghost()
-                            .label(t(cx, "tools.remember_key"))
-                            .on_click(cx.listener(|this, _, _, cx| this.save_key(true, cx))),
-                    )
-                    .child(
-                        Button::new("load-signing-key")
-                            .small()
-                            .ghost()
-                            .label(t(cx, "tools.load_key"))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.load_key(true, window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("delete-signing-key")
-                            .small()
-                            .ghost()
-                            .label(t(cx, "tools.clear_key"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.clear_saved_key(true, window, cx)
-                            })),
-                    ),
+                    .child(Input::new(&self.sign_key).cleanable(true).w(px(240.))),
             )
             .child(
                 div()
                     .h_flex()
                     .gap_2()
+                    .child(t(cx, "tools.result"))
+                    .child(div().flex_1())
                     .child(
                         Button::new("calculate-signature")
                             .small()
@@ -494,6 +531,23 @@ impl Tools {
                     .disabled(true)
                     .w_full()
                     .font_family(cx.theme().mono_font_family.clone()),
-            )
+            );
+        let content = div()
+            .v_flex()
+            .size_full()
+            .min_h_0()
+            .child(div().px_3().pt_2().child(self.signing_alias(cx)))
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("sign-main-columns")
+                        .child(resizable_panel().child(left))
+                        .child(resizable_panel().child(right)),
+                ),
+            );
+        self.signing_workbench(
+            content.into_any_element(),
+            px((f32::from(window.viewport_size().height) - 180.).max(300.)),
+            cx,
+        )
     }
 }

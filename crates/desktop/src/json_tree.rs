@@ -306,6 +306,14 @@ impl JsonTree {
                         .min_w_0()
                         .flex_1()
                         .pr_2()
+                        .when(
+                            cx.global::<crate::preferences::Preferences>().tool_wrap[2],
+                            |d| d.whitespace_normal(),
+                        )
+                        .when(
+                            !cx.global::<crate::preferences::Preferences>().tool_wrap[2],
+                            |d| d.whitespace_nowrap(),
+                        )
                         .id(("json-select-row", index))
                         .cursor(CursorStyle::IBeam)
                         .on_mouse_down(

@@ -131,6 +131,7 @@ impl Cache {
     pub fn new(path: &Path, profile: &Profile, database: &str, category: &str) -> Self {
         // No credentials, display names or runtime generations in persistent target identity.
         let target = serde_json::to_string(&(
+            "directory-comments-v2",
             profile.id,
             profile.kind,
             &profile.host,

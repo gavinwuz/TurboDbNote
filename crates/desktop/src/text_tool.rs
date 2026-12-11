@@ -1,11 +1,14 @@
 use super::*;
 use Operation::*;
 use engine::text::Operation;
-use gpui_component::{
-    Icon,
-    resizable::{h_resizable, resizable_panel},
-};
+use gpui_component::resizable::{h_resizable, resizable_panel};
 
+const CODECS: &[(Operation, &str)] = &[
+    (Base64Encode, "tools.base64_encode"),
+    (Base64Decode, "tools.base64_decode"),
+    (HtmlEncode, "tools.html_encode"),
+    (HtmlDecode, "tools.html_decode"),
+];
 const URL: &[(Operation, &str)] = &[
     (UrlEncode, "tools.text_url_encode"),
     (UrlDecode, "tools.text_url_decode"),
@@ -44,6 +47,7 @@ const CASE: &[(Operation, &str)] = &[
     (Inverse, "tools.text_inverse"),
 ];
 const GROUPS: &[(&str, &[(Operation, &str)])] = &[
+    ("tools.text_codec_group", CODECS),
     ("tools.text_url_group", URL),
     ("tools.text_escape_group", ESCAPES),
     ("tools.text_line_group", LINES),
@@ -156,9 +160,13 @@ pub(super) struct TextTool {
 
 impl TextTool {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let input = cx.new(|cx| InputState::new(window, cx).multi_line(true).soft_wrap(true));
         let separator = cx.new(|cx| InputState::new(window, cx).default_value(","));
-        let output = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let output = cx.new(|cx| InputState::new(window, cx).multi_line(true).soft_wrap(true));
+        let wrap = cx.global::<crate::preferences::Preferences>().tool_wrap[1];
+        for field in [&input, &output] {
+            field.update(cx, |state, cx| state.set_soft_wrap(wrap, window, cx));
+        }
         let owner = cx.entity().downgrade();
         let field = input.downgrade();
         input.update(cx, |state, _| {
@@ -281,54 +289,115 @@ impl Render for TextTool {
         let owner = cx.entity().downgrade();
         let output = self.output.clone();
         let theme = cx.theme();
-        let presets = [
-            (UrlEncode, IconName::Globe, theme.info),
-            (UrlDecode, IconName::Undo2, theme.info),
-            (Escape, IconName::SquareTerminal, theme.success),
-            (Unescape, IconName::Redo2, theme.success),
-            (Join, IconName::Minimize, theme.warning),
-            (Split, IconName::Maximize, theme.warning),
-        ];
-        let controls =
-            div()
-                .id("text-tool-actions")
-                .h_flex()
-                .gap_1()
-                .overflow_x_scroll()
-                .children(presets.into_iter().enumerate().map(
-                    |(index, (operation, icon, color))| {
-                        Button::new(("text-operation", index))
-                            .small()
-                            .ghost()
-                            .flex_shrink_0()
-                            .icon(Icon::new(icon).text_color(color))
-                            .label(operation_label(operation, cx))
-                            .selected(self.operation == operation)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.choose(operation, window, cx)
-                            }))
-                    },
-                ))
-                .child(
-                    Button::new("text-more")
+        let decode = matches!(
+            self.operation,
+            UrlDecode | Unescape | Base64Decode | HtmlDecode
+        );
+        let controls = div()
+            .id("text-tool-actions")
+            .h_flex()
+            .gap_1()
+            .overflow_x_scroll()
+            .children(
+                [
+                    (Escape, Unescape, "tools.text_escape_group"),
+                    (UrlEncode, UrlDecode, "tools.text_url_group"),
+                    (Base64Encode, Base64Decode, "tools.text_base64"),
+                    (HtmlEncode, HtmlDecode, "tools.text_html"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (encode, dec, label))| {
+                    Button::new(("text-codec", i))
                         .small()
                         .ghost()
-                        .flex_shrink_0()
-                        .icon(IconName::Ellipsis)
-                        .label(t(cx, "tools.text_more"))
-                        .dropdown_menu(move |menu, window, cx| {
-                            let owner = owner.clone();
-                            grouped_menu(
-                                menu,
-                                move |operation, window, cx| {
-                                    let _ = owner
-                                        .update(cx, |this, cx| this.choose(operation, window, cx));
-                                },
-                                window,
-                                cx,
-                            )
-                        }),
-                );
+                        .label(t(cx, label))
+                        .selected(self.operation == encode || self.operation == dec)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose(if decode { dec } else { encode }, window, cx)
+                        }))
+                }),
+            )
+            .child(
+                div().h_flex().gap_2().child(t(cx, "tools.wrap")).child(
+                    gpui_component::switch::Switch::new("text-wrap")
+                        .checked(cx.global::<crate::preferences::Preferences>().tool_wrap[1])
+                        .on_click(cx.listener(|this, checked, window, cx| {
+                            save_tool_wrap(1, *checked, cx);
+                            for field in [&this.input, &this.output] {
+                                field.update(cx, |state, cx| {
+                                    state.set_soft_wrap(*checked, window, cx)
+                                });
+                            }
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(div().flex_1())
+            .children(
+                [(false, "tools.encode"), (true, "tools.decode")]
+                    .into_iter()
+                    .map(|(dec, label)| {
+                        Button::new(("text-direction", usize::from(dec)))
+                            .small()
+                            .ghost()
+                            .label(t(cx, label))
+                            .selected(decode == dec)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let op = match this.operation {
+                                    Escape | Unescape => {
+                                        if dec {
+                                            Unescape
+                                        } else {
+                                            Escape
+                                        }
+                                    }
+                                    Base64Encode | Base64Decode => {
+                                        if dec {
+                                            Base64Decode
+                                        } else {
+                                            Base64Encode
+                                        }
+                                    }
+                                    HtmlEncode | HtmlDecode => {
+                                        if dec {
+                                            HtmlDecode
+                                        } else {
+                                            HtmlEncode
+                                        }
+                                    }
+                                    _ => {
+                                        if dec {
+                                            UrlDecode
+                                        } else {
+                                            UrlEncode
+                                        }
+                                    }
+                                };
+                                this.choose(op, window, cx);
+                            }))
+                    }),
+            )
+            .child(
+                Button::new("text-more")
+                    .small()
+                    .ghost()
+                    .flex_shrink_0()
+                    .icon(IconName::Ellipsis)
+                    .label(t(cx, "tools.text_more"))
+                    .dropdown_menu(move |menu, window, cx| {
+                        let owner = owner.clone();
+                        grouped_menu(
+                            menu,
+                            move |operation, window, cx| {
+                                let _ =
+                                    owner.update(cx, |this, cx| this.choose(operation, window, cx));
+                            },
+                            window,
+                            cx,
+                        )
+                    }),
+            );
         let result = div()
             .v_flex()
             .size_full()

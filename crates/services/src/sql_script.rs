@@ -688,7 +688,7 @@ pub fn editor_ranges(
     }
     Ok(ranges)
 }
-/// SQL query units execute a complete selection, or all statements when no selection exists.
+/// SQL query units execute the selection, or all statements when no selection exists.
 /// Execution plans keep the current-statement behavior when nothing is selected.
 pub fn editor_query_target(
     source: &str,
@@ -702,7 +702,36 @@ pub fn editor_query_target(
     } else {
         selection
     };
-    editor_target(source, dialect, selection, cursor).map(|(ranges, _)| ranges)
+    match editor_target(source, dialect, selection.clone(), cursor) {
+        Ok((ranges, _)) => Ok(ranges),
+        Err(error) if !explain && error == "notes.sql_selection_incomplete" => {
+            let selected = &source[selection.clone()];
+            let cuts_word = selected.chars().next_back().is_some_and(sql_word_char)
+                && source[selection.end..]
+                    .chars()
+                    .next()
+                    .is_some_and(sql_word_char);
+            let starts_at_statement = editor_ranges(source, dialect)?.into_iter().any(|range| {
+                range.start <= selection.start
+                    && selection.end <= range.end
+                    && leading_code_offset(&source[range.start..selection.start], dialect)
+                        == selection.start - range.start
+            });
+            if starts_at_statement
+                && !cuts_word
+                && notebook_query::is_selected_read_query(kind(dialect), selected)
+            {
+                Ok(std::iter::once(selection).collect())
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn sql_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '$')
 }
 /// A selection must contain complete statement code. Leading/trailing whitespace may be omitted.
 pub fn editor_target(
@@ -1774,6 +1803,22 @@ mod editor_range_tests {
             assert_eq!(plan, vec![all[1].clone()]);
             assert!(editor_query_target(sql, dialect, cursor..cursor + 3, cursor, false).is_err());
         }
+    }
+    #[test]
+    fn selected_query_can_leave_a_where_clause_on_the_same_line() {
+        let source = "SELECT 1;\nSELECT id FROM orders WHERE id = 5;\nSELECT 2;";
+        let start = source.find("SELECT id").unwrap();
+        let end = source.find(" WHERE").unwrap();
+        let plan = editor_query_target(source, SqlDialect::Sqlite, start..end, end, false).unwrap();
+        assert_eq!(&source[plan[0].clone()], "SELECT id FROM orders");
+        assert!(
+            editor_query_target(source, SqlDialect::Sqlite, start..end - 1, end, false).is_err()
+        );
+        assert!(
+            editor_query_target(source, SqlDialect::Sqlite, start..end + 6, end, false).is_err()
+        );
+        let write = "DELETE FROM orders WHERE id = 5;";
+        assert!(editor_query_target(write, SqlDialect::Sqlite, 0..18, 18, false).is_err());
     }
     #[test]
     fn unified_query_segmentation_preserves_session_commands_and_large_statements() {

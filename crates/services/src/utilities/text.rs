@@ -2,6 +2,10 @@ use super::{LIMIT, url_decode, url_encode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
+    Base64Encode,
+    Base64Decode,
+    HtmlEncode,
+    HtmlDecode,
     UrlEncode,
     UrlDecode,
     FormEncode,
@@ -40,6 +44,26 @@ impl Operation {
             return Err("tools.limit".into());
         }
         let result = match self {
+            Base64Encode => {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
+            }
+            Base64Decode => {
+                use base64::Engine;
+                String::from_utf8(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(text.split_whitespace().collect::<String>())
+                        .map_err(|_| "tools.invalid")?,
+                )
+                .map_err(|_| "tools.invalid")?
+            }
+            HtmlEncode => text
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#39;"),
+            HtmlDecode => html_escape::decode_html_entities(text).into_owned(),
             UrlEncode => url_encode(text),
             UrlDecode => url_decode(text, false)?,
             FormEncode => url_encode(text).replace("%20", "+"),
@@ -195,8 +219,23 @@ fn name_case(operation: Operation, text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::Operation;
     use super::Operation::*;
 
+    #[test]
+    fn codecs_preserve_unicode_and_reject_invalid_utf8() {
+        let text = "中文 & < >\n";
+        for (encode, decode) in [
+            (Operation::Base64Encode, Operation::Base64Decode),
+            (Operation::HtmlEncode, Operation::HtmlDecode),
+        ] {
+            assert_eq!(
+                decode.apply(&encode.apply(text, "").unwrap(), "").unwrap(),
+                text
+            );
+        }
+        assert!(Operation::Base64Decode.apply("/w==", "").is_err());
+    }
     #[test]
     fn distinguishes_form_decoding_and_roundtrips_json_escapes() {
         assert_eq!(UrlDecode.apply("a+b%2Bc", "").unwrap(), "a+b+c");

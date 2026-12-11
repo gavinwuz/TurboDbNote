@@ -199,6 +199,7 @@ impl Default for DatabasePreferences {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub tool_wrap: [bool; 3],
     pub dark: Option<bool>,
     pub ai: AiPreferences,
     pub general: GeneralPreferences,
@@ -212,6 +213,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            tool_wrap: [true; 3],
             dark: None,
             ai: AiPreferences::default(),
             general: GeneralPreferences::default(),

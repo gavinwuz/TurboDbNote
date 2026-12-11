@@ -10,7 +10,7 @@ macro_rules! tool_icon_asset {
     };
 }
 
-const TOOL_ICONS: [(&str, &[u8]); 12] = [
+const TOOL_ICONS: [(&str, &[u8]); 14] = [
     tool_icon_asset!("compare"),
     tool_icon_asset!("jwt"),
     tool_icon_asset!("time"),
@@ -23,6 +23,8 @@ const TOOL_ICONS: [(&str, &[u8]); 12] = [
     tool_icon_asset!("text"),
     tool_icon_asset!("password"),
     tool_icon_asset!("id"),
+    tool_icon_asset!("password"),
+    tool_icon_asset!("hash-sign"),
 ];
 
 pub fn tool_icon(index: usize) -> gpui_component::Icon {

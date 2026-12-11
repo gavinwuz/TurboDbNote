@@ -1486,24 +1486,9 @@ impl NoteLibrary {
 }
 
 fn table_alias(name: &str) -> String {
-    let alias = name
-        .split('_')
-        .filter_map(|part| part.chars().next())
-        .filter(char::is_ascii_alphabetic)
-        .map(|c| c.to_ascii_lowercase())
-        .collect::<String>();
-    if alias.is_empty() {
-        "t".into()
-    } else if [
-        "as", "on", "in", "or", "by", "if", "is", "to", "do", "of", "at",
-    ]
-    .contains(&alias.as_str())
-    {
-        format!("t{alias}")
-    } else {
-        alias
-    }
+    turbodbn_services::database::sql_assist::table_alias(name)
 }
+
 #[cfg(test)]
 mod table_alias_tests {
     #[test]

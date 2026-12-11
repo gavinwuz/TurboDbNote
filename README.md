@@ -232,3 +232,5 @@ Redis-bound Note cells support bounded read-only commands, typed Key query gener
 Center tabs remain ungrouped until explicitly organized from their context menu. Create or join a named, colored inline group, or group tabs of the same type in the current pane. Collapse without closing pages; ungroup to restore original order. The overflow menu keeps the current page separate and lists actual groups.
 
 Redis Note results show type and TTL attributes, with per-Key TTL in MGET. Read/write mode enables confirmed value/member/expiry editing; Admin adds bounded snapshot-checked Key deletion. Typed commands remain read-only, and stale or uncertain writes require a fresh query.
+
+URL Signing is a separate local utility. URL queries, JSON objects, URL-encoded forms, pasted multipart/form-data and CSV feed a bounded editable parameter table. Duplicate parameters and empty values remain explicit; nested JSON stays compact text and numeric precision is retained. File parts are descriptors, not file reads or signing payloads. CSV export and encrypted named profiles do not send requests or automatically calculate signatures.

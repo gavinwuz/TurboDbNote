@@ -420,6 +420,13 @@ pub fn validate_script_statement(kind: DatabaseKind, sql: &str) -> Result<bool, 
     let statement = parse_for(kind, sql, true)?;
     inspect(&statement, kind).map(|inspection| !inspection.writes)
 }
+
+pub(crate) fn is_selected_read_query(kind: DatabaseKind, sql: &str) -> bool {
+    parse(kind, sql).is_ok_and(|statement| {
+        matches!(statement, Statement::Query(_))
+            && inspect(&statement, kind).is_ok_and(|inspection| !inspection.writes)
+    })
+}
 /// Explicit table-view entry may refresh a plain read, never a changed write,
 /// locking read, multi-statement script or unreviewed function call.
 pub fn automatic_table_read(kind: DatabaseKind, sql: &str) -> bool {

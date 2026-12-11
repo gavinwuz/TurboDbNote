@@ -106,6 +106,7 @@ pub trait CompletionProvider {
         self.completion_icon(item, cx)
             .map(gpui::IntoElement::into_any_element)
     }
+    fn completion_trailing(&self,_item:&CompletionItem,_cx:&gpui::App)->Option<gpui::AnyElement>{None}
     fn completion_documentation(
         &self,
         _item: &CompletionItem,

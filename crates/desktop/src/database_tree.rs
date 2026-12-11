@@ -571,7 +571,7 @@ impl DatabaseView {
                                             search: String::new(),
                                             offset: remote_offset,
                                             limit: 200,
-                                            include_comments: false,
+                                            include_comments: bucket == "relations",
                                         }
                                     } else {
                                         Action::Catalog

@@ -18,7 +18,9 @@ pub const KINDS: [&str; 8] = [
     "qr",
 ];
 mod circular_code;
+pub mod crypto;
 pub mod generate;
+pub mod sign_parameters;
 pub mod text;
 mod wechat_code;
 
@@ -280,6 +282,280 @@ pub fn format_json(input: &str, indent: &str, sorted: bool) -> Result<String, St
     String::from_utf8(bytes).map_err(|_| fail())
 }
 
+pub const FORMATS: [&str; 8] = ["JSON", "SQL", "YAML", "XML", "HTML", "TOML", "INI", "Auto"];
+pub fn detect_format(input: &str) -> Option<&'static str> {
+    let text = input.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if serde_json::from_str::<serde_json::Value>(text).is_ok() {
+        return Some("JSON");
+    }
+    if text.starts_with('<') {
+        return Some(
+            if text.to_ascii_lowercase().contains("<html")
+                || text.to_ascii_lowercase().starts_with("<!doctype html")
+            {
+                "HTML"
+            } else {
+                "XML"
+            },
+        );
+    }
+    if [
+        "SELECT ", "INSERT ", "UPDATE ", "DELETE ", "CREATE ", "WITH ",
+    ]
+    .iter()
+    .any(|p| text.to_ascii_uppercase().starts_with(p))
+    {
+        return Some("SQL");
+    }
+    if toml::from_str::<toml::Value>(text).is_ok() {
+        return Some("TOML");
+    }
+    if parse_ini(text).is_ok() {
+        return Some("INI");
+    }
+    if serde_yaml::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_object() || v.is_array())
+    {
+        return Some("YAML");
+    }
+    None
+}
+fn parse_ini(text: &str) -> Result<serde_json::Value, String> {
+    let mut root = serde_json::Map::new();
+    let mut section = String::new();
+    let mut count = 0;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with([';', '#']) {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_owned();
+            if section.is_empty() {
+                return Err(fail());
+            }
+            root.entry(section.clone())
+                .or_insert_with(|| serde_json::json!({}));
+            continue;
+        }
+        let (key, value) = line.split_once('=').ok_or_else(fail)?;
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(fail());
+        }
+        count += 1;
+        let map = if section.is_empty() {
+            &mut root
+        } else {
+            root.get_mut(&section)
+                .and_then(|v| v.as_object_mut())
+                .ok_or_else(fail)?
+        };
+        if map
+            .insert(key.into(), serde_json::Value::String(value.trim().into()))
+            .is_some()
+        {
+            return Err(fail());
+        }
+    }
+    if count == 0 {
+        return Err(fail());
+    }
+    Ok(serde_json::Value::Object(root))
+}
+pub fn convert_document(
+    input: &str,
+    source: &str,
+    target: &str,
+    indent: &str,
+    order: i8,
+) -> Result<String, String> {
+    if input.len() > LIMIT {
+        return Err("tools.limit".into());
+    }
+    let source = if source == "Auto" {
+        detect_format(input).ok_or_else(fail)?
+    } else {
+        source
+    };
+    let target = if target == "Auto" { source } else { target };
+    if ["SQL", "HTML", "XML"].contains(&source) {
+        if source != target {
+            return Err(fail());
+        }
+        return format_document(input, source, indent, order);
+    }
+    let value: serde_json::Value = match source {
+        "JSON" => serde_json::from_str(input).map_err(|_| fail())?,
+        "YAML" => serde_yaml::from_str(input).map_err(|_| fail())?,
+        "TOML" => serde_json::to_value(toml::from_str::<toml::Value>(input).map_err(|_| fail())?)
+            .map_err(|_| fail())?,
+        "INI" => parse_ini(input)?,
+        _ => return Err(fail()),
+    };
+    let json = serde_json::to_string(&value).map_err(|_| fail())?;
+    let ordered = format_document(&json, "JSON", indent, order)?;
+    let value: serde_json::Value = serde_json::from_str(&ordered).map_err(|_| fail())?;
+    match target {
+        "JSON" => Ok(ordered),
+        "YAML" => serde_yaml::to_string(&value).map_err(|_| fail()),
+        "TOML" => toml::to_string_pretty(&value).map_err(|_| fail()),
+        "XML" => format_document(&ordered, "TOXML", indent, 0),
+        "INI" => {
+            fn scalar(v: &serde_json::Value) -> Result<String, String> {
+                match v {
+                    serde_json::Value::String(s) if !s.contains(['\r', '\n']) => Ok(s.clone()),
+                    serde_json::Value::Number(_) | serde_json::Value::Bool(_) => Ok(v.to_string()),
+                    _ => Err(fail()),
+                }
+            }
+            let map = value.as_object().ok_or_else(fail)?;
+            let mut out = String::new();
+            for (k, v) in map {
+                if !v.is_object() {
+                    if k.contains(['=', '\n', '\r', '[', ']']) {
+                        return Err(fail());
+                    }
+                    out.push_str(&format!("{k}={}\n", scalar(v)?));
+                }
+            }
+            for (section, v) in map {
+                if let Some(map) = v.as_object() {
+                    if section.contains(['[', ']', '\r', '\n']) {
+                        return Err(fail());
+                    }
+                    out.push_str(&format!("\n[{section}]\n"));
+                    for (k, v) in map {
+                        if k.contains(['=', '\r', '\n']) {
+                            return Err(fail());
+                        }
+                        out.push_str(&format!("{k}={}\n", scalar(v)?));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(fail()),
+    }
+}
+
+pub fn format_document(input: &str, kind: &str, indent: &str, order: i8) -> Result<String, String> {
+    if input.len() > LIMIT {
+        return Err("tools.limit".into());
+    }
+    if kind == "SQL" {
+        return format(input, false);
+    }
+    if kind == "XML" || kind == "HTML" {
+        // Indenting mixed content or entity-reference events changes text values.
+        // Preserve the original XML when meaningful text is present.
+        if kind == "XML" {
+            let document = roxmltree::Document::parse(input).map_err(|_| fail())?;
+            if document
+                .descendants()
+                .any(|n| n.is_text() && n.text().is_some_and(|t| !t.trim().is_empty()))
+            {
+                return Ok(input.to_owned());
+            }
+        }
+        let mut reader = quick_xml::Reader::from_str(input);
+        let mut writer = quick_xml::Writer::new_with_indent(
+            Vec::new(),
+            if indent == "\t" { b'\t' } else { b' ' },
+            indent.len().max(1),
+        );
+        loop {
+            match reader.read_event().map_err(|_| fail())? {
+                quick_xml::events::Event::Eof => break,
+                event => writer.write_event(event).map_err(|_| fail())?,
+            }
+        }
+        return String::from_utf8(writer.into_inner()).map_err(|_| fail());
+    }
+    let mut value: serde_json::Value = if kind == "YAML" {
+        serde_yaml::from_str(input).map_err(|_| fail())?
+    } else {
+        serde_json::from_str(input).map_err(|_| fail())?
+    };
+    if kind == "TOXML" {
+        fn node(name: &str, value: &serde_json::Value, out: &mut String) {
+            out.push('<');
+            out.push_str(name);
+            out.push('>');
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, value) in map {
+                        if key.chars().enumerate().all(|(i, c)| {
+                            if i == 0 {
+                                c.is_alphabetic() || c == '_'
+                            } else {
+                                c.is_alphanumeric() || c == '_' || c == '-' || c == '.'
+                            }
+                        }) && !key.is_empty()
+                        {
+                            node(key, value, out)
+                        } else {
+                            out.push_str("<entry><key>");
+                            out.push_str(&html_escape::encode_text(key));
+                            out.push_str("</key>");
+                            node("value", value, out);
+                            out.push_str("</entry>");
+                        }
+                    }
+                }
+                serde_json::Value::Array(values) => {
+                    for value in values {
+                        node("item", value, out)
+                    }
+                }
+                serde_json::Value::Null => {}
+                serde_json::Value::String(text) => out.push_str(&html_escape::encode_text(text)),
+                other => out.push_str(&other.to_string()),
+            }
+            out.push_str("</");
+            out.push_str(name);
+            out.push('>');
+        }
+        let mut xml = String::new();
+        node("root", &value, &mut xml);
+        return format_document(&xml, "XML", indent, 0);
+    }
+    fn sort(v: &mut serde_json::Value, order: i8) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for v in map.values_mut() {
+                    sort(v, order)
+                }
+                if order != 0 {
+                    let mut entries = std::mem::take(map).into_iter().collect::<Vec<_>>();
+                    entries.sort_by(|a, b| {
+                        if order > 0 {
+                            a.0.cmp(&b.0)
+                        } else {
+                            b.0.cmp(&a.0)
+                        }
+                    });
+                    map.extend(entries);
+                }
+            }
+            serde_json::Value::Array(a) => {
+                for v in a {
+                    sort(v, order)
+                }
+            }
+            _ => {}
+        }
+    }
+    sort(&mut value, order);
+    if kind == "YAML" {
+        return serde_yaml::to_string(&value).map_err(|_| fail());
+    }
+    let text = serde_json::to_string(&value).map_err(|_| fail())?;
+    format_json(&text, indent, false)
+}
+
 pub fn run(
     kind: &str,
     input: &str,
@@ -463,6 +739,9 @@ pub fn run(
             Ok(output(times.join("\n")))
         }
         "image" => {
+            if input.trim().starts_with("https://") || input.trim().starts_with("http://") {
+                return load_image_url(input.trim());
+            }
             let data = input
                 .trim()
                 .split_once(',')
@@ -478,6 +757,19 @@ pub fn run(
             image_output(&bytes)
         }
         "qr" => {
+            // Automatic recognition treats ordinary text and web URLs as payloads.
+            // Only positively identified image bytes enter the decoder.
+            if option == "decode" && !input.trim().starts_with("data:image/") {
+                let image = STANDARD
+                    .decode(input.split_whitespace().collect::<String>())
+                    .ok();
+                if image
+                    .as_ref()
+                    .is_none_or(|bytes| image::guess_format(bytes).is_err())
+                {
+                    return run("qr", input, right, "generate", key);
+                }
+            }
             if option != "generate" {
                 let invalid_image = || "tools.qr_image_invalid".to_owned();
                 let data = input
@@ -602,6 +894,38 @@ pub fn decode_qr_image(bytes: &[u8], option: &str) -> Result<Output, String> {
         image: Some(encode_png(&image)?),
         qr_format: format,
     })
+}
+
+fn load_image_url(address: &str) -> Result<Output, String> {
+    use std::io::Read;
+    let url = reqwest::Url::parse(address).map_err(|_| fail())?;
+    if !url.username().is_empty() || url.password().is_some() || url.host_str().is_none() {
+        return Err(fail());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| fail())?;
+    let response = client
+        .get(url)
+        .send()
+        .map_err(|_| "tools.image_download".to_string())?
+        .error_for_status()
+        .map_err(|_| "tools.image_download".to_string())?;
+    const MAX: u64 = 16 * 1024 * 1024;
+    if response.content_length().is_some_and(|n| n > MAX) {
+        return Err("tools.limit".into());
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "tools.image_download".to_string())?;
+    if bytes.len() as u64 > MAX {
+        return Err("tools.limit".into());
+    }
+    image_output(&bytes)
 }
 
 pub fn image_output(bytes: &[u8]) -> Result<Output, String> {
@@ -837,6 +1161,67 @@ mod tests {
             ]
         );
         assert!(lines[3].right.is_empty());
+    }
+    #[test]
+    fn configuration_conversion_is_explicit_and_loss_checked() {
+        assert_eq!(detect_format(r#"{"port":80}"#), Some("JSON"));
+        let toml = convert_document(r#"{"server":{"port":80}}"#, "Auto", "TOML", "  ", 0).unwrap();
+        let back = convert_document(&toml, "TOML", "JSON", "", 0).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&back).unwrap(),
+            serde_json::json!({"server":{"port":80}})
+        );
+        let ini = convert_document(r#"{"server":{"port":80}}"#, "JSON", "INI", "  ", 0).unwrap();
+        assert!(ini.contains("[server]"));
+        assert!(convert_document(r#"{"rows":[1,2]}"#, "JSON", "INI", "  ", 0).is_err());
+        assert!(convert_document("SELECT 1", "SQL", "XML", "  ", 0).is_err());
+    }
+    #[test]
+    fn compact_json_and_xml_conversion() {
+        let compact =
+            format_document("{\n \"b\": [1,2], \"a\": \"text\"\n}", "JSON", "", 0).unwrap();
+        assert!(!compact.contains('\n'));
+        assert_eq!(compact, r#"{"b":[1,2],"a":"text"}"#);
+        let xml = format_document(r#"{"a":"<&","bad name":[1,true]}"#, "TOXML", "  ", 0).unwrap();
+        roxmltree::Document::parse(&xml).unwrap();
+        let document = roxmltree::Document::parse(&xml).unwrap();
+        assert_eq!(
+            document
+                .descendants()
+                .find(|n| n.has_tag_name("a"))
+                .unwrap()
+                .text(),
+            Some("<&")
+        );
+        assert!(xml.contains("<key>bad name</key>"));
+    }
+    #[test]
+    fn document_formats_preserve_order_and_values() {
+        let source = r#"{"b":2,"a":1,"rows":[3,1]}"#;
+        let descending = format_document(source, "JSON", "  ", -1).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&descending).unwrap();
+        assert_eq!(value["rows"], serde_json::json!([3, 1]));
+        assert!(
+            format_document(source, "YAML", "  ", 0)
+                .unwrap()
+                .contains("b: 2")
+        );
+        assert!(
+            format_document("<root><a>1</a></root>", "XML", "  ", 0)
+                .unwrap()
+                .contains("<a>1</a>")
+        );
+    }
+    #[test]
+    fn automatic_qr_keeps_web_addresses_as_payload() {
+        let address = "https://example.test/#/page?value=1";
+        let generated = run("qr", address, "", "decode", "").unwrap();
+        assert_eq!(
+            decode_qr_image(&generated.image.unwrap(), "decode")
+                .unwrap()
+                .text,
+            address
+        );
     }
     #[test]
     fn qr_roundtrip() {

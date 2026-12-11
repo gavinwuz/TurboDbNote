@@ -198,9 +198,67 @@ pub fn table_select_allowed(
         .iter()
         .filter(|t| !matches!(t, Token::Whitespace(_)))
         .collect::<Vec<_>>();
-    tail.is_empty() || matches!(tail.as_slice(), [Token::SemiColon])
+    tail.is_empty()
+        || matches!(tail.as_slice(), [Token::SemiColon])
+        || starts_next_statement(&source[word.range.end..], &tail)
 }
 
+fn starts_next_statement(remainder: &str, tokens: &[&Token]) -> bool {
+    let first = remainder.trim_start();
+    remainder[..remainder.len() - first.len()].contains('\n')
+        && matches!(tokens.first(), Some(Token::Word(word))
+            if matches!(word.value.to_ascii_uppercase().as_str(), "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "EXPLAIN"))
+}
+
+pub fn table_alias(name: &str) -> String {
+    let chars = name.chars().collect::<Vec<_>>();
+    let mut alias = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_ascii_alphabetic() {
+            continue;
+        }
+        let boundary = i == 0
+            || !chars[i - 1].is_ascii_alphanumeric()
+            || (c.is_ascii_uppercase()
+                && (chars[i - 1].is_ascii_lowercase()
+                    || chars[i - 1].is_ascii_digit()
+                    || chars[i - 1].is_ascii_uppercase()
+                        && chars.get(i + 1).is_some_and(char::is_ascii_lowercase)));
+        if boundary {
+            alias.push(c.to_ascii_lowercase());
+        }
+    }
+    if alias.is_empty() {
+        return "t".into();
+    }
+    if [
+        "as", "on", "in", "or", "by", "if", "is", "to", "do", "of", "at", "select", "from",
+        "where", "join", "group", "order", "limit",
+    ]
+    .contains(&alias.as_str())
+    {
+        alias.push('2');
+    }
+    alias
+}
+fn select_with_alias(kind: Option<DatabaseKind>, table: &str) -> String {
+    let tokens = Tokenizer::new(dialect(kind).as_ref(), table)
+        .tokenize()
+        .unwrap_or_default();
+    let name = tokens
+        .iter()
+        .rev()
+        .find_map(|t| {
+            if let Token::Word(w) = t {
+                Some(w.value.as_str())
+            } else {
+                None
+            }
+        })
+        .unwrap_or("t");
+    let alias = table_alias(name);
+    format!("SELECT {alias}.* FROM {table} AS {alias}")
+}
 pub fn table_select_text(
     kind: Option<DatabaseKind>,
     source: &str,
@@ -214,8 +272,12 @@ pub fn table_select_text(
         .tokenize()
         .ok()?;
     Some(format!(
-        "SELECT * FROM {table}{}",
-        if tail.iter().any(|t| matches!(t, Token::SemiColon)) {
+        "{}{}",
+        select_with_alias(kind, table),
+        if matches!(
+            tail.iter().find(|t| !matches!(t, Token::Whitespace(_))),
+            Some(Token::SemiColon)
+        ) {
             ""
         } else {
             ";"
@@ -367,8 +429,18 @@ pub fn complete(
         .unwrap_or_default();
     let statement_start = significant.is_empty() || last == ";";
     let remainder = &source[end..];
-    let template_allowed =
-        statement_start && (remainder.trim().is_empty() || remainder.trim_start().starts_with(';'));
+    let template_allowed = statement_start
+        && (remainder.trim().is_empty()
+            || remainder.trim_start().starts_with(';')
+            || Tokenizer::new(dialect(kind).as_ref(), remainder)
+                .tokenize()
+                .is_ok_and(|tokens| {
+                    let tokens = tokens
+                        .iter()
+                        .filter(|token| !matches!(token, Token::Whitespace(_)))
+                        .collect::<Vec<_>>();
+                    starts_next_statement(remainder, &tokens)
+                }));
     let template_end = if remainder.trim_start().starts_with(';') {
         end + remainder.len() - remainder.trim_start().len() + 1
     } else {
@@ -443,16 +515,13 @@ pub fn complete(
             } else {
                 format!("{}.{}", table.schema, table.name)
             };
-            if template_allowed {
-                push(
-                    label,
-                    format!("SELECT * FROM {name};"),
-                    name,
-                    SuggestionKind::Query,
-                );
-            } else {
-                push(label, name, String::new(), SuggestionKind::Table);
-            }
+            push(
+                label.clone(),
+                name.clone(),
+                String::new(),
+                SuggestionKind::Table,
+            );
+
             matched_table = true;
         }
     }
@@ -491,7 +560,7 @@ pub fn complete(
             let name = quote(kind, &source[start..end]);
             push(
                 source[start..end].into(),
-                format!("SELECT * FROM {name};"),
+                format!("{};", select_with_alias(kind, &name)),
                 name,
                 SuggestionKind::Query,
             );
@@ -664,6 +733,20 @@ mod tests {
         }
     }
     #[test]
+    fn aliases_split_acronyms_camel_case_and_underscores() {
+        for (name, expected) in [
+            ("activity", "a"),
+            ("activity_answer_award", "aaa"),
+            ("accountUser", "au"),
+            ("HTTPAccessLog", "hal"),
+            ("user_APIKey", "uak"),
+            ("cq_itemtype", "ci"),
+            ("表", "t"),
+        ] {
+            assert_eq!(table_alias(name), expected);
+        }
+    }
+    #[test]
     fn t_select_generation_respects_statements_comments_and_relation_positions() {
         for (source, allowed) in [
             ("", true),
@@ -705,7 +788,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             table_select_text(Some(DatabaseKind::MySql), source, &word, "`game_account`"),
-            Some("SELECT * FROM `game_account`".into())
+            Some("SELECT ga.* FROM `game_account` AS ga".into())
         );
         assert_eq!(&source[word.range.clone()], "ga");
     }
@@ -737,9 +820,14 @@ mod tests {
         );
         let item = result
             .iter()
-            .find(|s| s.kind == SuggestionKind::Query)
+            .find(|s| s.kind == SuggestionKind::Table)
             .unwrap();
-        assert_eq!(item.insert, "SELECT * FROM `用户``表`;");
+        assert_eq!(item.insert, "`用户``表`");
+        let word = completion_word(Some(DatabaseKind::MySql), sql, "-- note\n用".len()).unwrap();
+        assert_eq!(
+            table_select_text(Some(DatabaseKind::MySql), sql, &word, &item.insert).unwrap(),
+            "SELECT t.* FROM `用户``表` AS t;"
+        );
         assert_eq!(item.range, "-- note\n".len()..sql.len());
         let tables = vec![TableName {
             schema: "public".into(),
@@ -757,7 +845,7 @@ mod tests {
         assert!(
             result
                 .iter()
-                .any(|s| s.insert == "SELECT * FROM \"orders\";")
+                .any(|s| s.insert == "SELECT o.* FROM \"orders\" AS o;")
         );
     }
     #[test]
@@ -769,7 +857,7 @@ mod tests {
             .unwrap();
         let mut changed = source.to_owned();
         changed.replace_range(candidate.range, &candidate.insert);
-        assert_eq!(changed, "SELECT * FROM `orders`; SELECT 2;");
+        assert_eq!(changed, "SELECT o.* FROM `orders` AS o; SELECT 2;");
         assert!(
             !complete(None, "orders WHERE id=1", 6, &[])
                 .iter()
@@ -793,6 +881,39 @@ mod tests {
         );
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].label, "first.orders");
+    }
+    #[test]
+    fn offers_both_table_actions_before_the_next_statement() {
+        let source = "SELECT 1;\nord\nSELECT 2;";
+        let offset = source.find("ord").unwrap() + 3;
+        let candidates = complete(
+            Some(DatabaseKind::MySql),
+            source,
+            offset,
+            &[table("orders")],
+        );
+        let table = candidates
+            .iter()
+            .find(|s| s.kind == SuggestionKind::Table)
+            .unwrap();
+        assert_eq!(table.insert, "`orders`");
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|s| s.kind == SuggestionKind::Table)
+                .count(),
+            1
+        );
+        assert!(!candidates.iter().any(|s| s.kind == SuggestionKind::Query));
+        let word = completion_word(Some(DatabaseKind::MySql), source, offset).unwrap();
+        let query =
+            table_select_text(Some(DatabaseKind::MySql), source, &word, &table.insert).unwrap();
+        let mut updated = source.to_owned();
+        updated.replace_range(table.range.clone(), &query);
+        assert_eq!(
+            updated,
+            "SELECT 1;\nSELECT o.* FROM `orders` AS o;\nSELECT 2;"
+        );
     }
     #[test]
     fn formatted_width_is_soft_and_long_literals_are_untouched() {
