@@ -315,7 +315,7 @@ mod tests {
         );
         assert_eq!(failure_class("mysql.error.syntax_1064"), "syntax");
         assert_eq!(failure_class("mysql.error.table_missing_1146"), "schema");
-        let mut record = Record::new(Uuid::new_v4(), Kind::Connection, Phase::Failed);
+        let mut record = Record::new(Uuid::nil(), Kind::Connection, Phase::Failed);
         record.failure = failure_class("ERROR 1045 authentication: hidden-detail");
         let text = record.line();
         assert!(
