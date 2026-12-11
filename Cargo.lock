@@ -8141,7 +8141,7 @@ dependencies = [
 
 [[package]]
 name = "turbodbn-core"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "serde",
  "serde_json",
@@ -8151,7 +8151,7 @@ dependencies = [
 
 [[package]]
 name = "turbodbn-diagnostics"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "libloading",
  "reqwest",
@@ -8164,7 +8164,7 @@ dependencies = [
 
 [[package]]
 name = "turbodbn-services"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -8220,7 +8220,7 @@ dependencies = [
 
 [[package]]
 name = "turbodbnote"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -8255,7 +8255,7 @@ dependencies = [
 
 [[package]]
 name = "turbodbnote-driver-host"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "chrono",
  "futures-util",
@@ -8278,7 +8278,7 @@ dependencies = [
 
 [[package]]
 name = "turbodbnote-tools"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "chrono",
  "regex",

@@ -4,6 +4,8 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+## [0.1.23] - 2026-12-11
+
 - Verified locally with 564 passing workspace tests (one ignored); correct shared directory-cache identity so table comments refresh without breaking cross-category search coverage.
 - Add local AES/DES utilities with encrypted named parameter profiles, date-grouped adjustable sidebars and confirmed replacement/deletion. Separate URL Signing from Hashing and support typed URL/JSON/form/multipart/CSV extraction, shared HTTP-style CSV column mapping and synchronized source/table updates; preserve existing rows on empty or invalid input and avoid repeated-extraction entity teardown.
 - Expand text conversion and formatting with Base64/HTML entities, JSON compaction, TOML/INI and explicit input/output formats. Add independent wrapping preferences and reorganize tool navigation. Improve image URL preview and ordinary-URL QR generation.
