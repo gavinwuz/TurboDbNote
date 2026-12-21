@@ -4,6 +4,8 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+## [0.1.24] - 2026-12-21
+
 - Add active-Note search with match counts, reading-mode context highlighting and navigation across retained query results; fix Excel-compatible grid selection copying and success feedback.
 - Respect the tray preference without repeated close prompts; identify pending Notes and cells, activate the target tab, and show consistent unsaved indicators in the title bar, tabs and More menu without counting running queries as unsaved.
 - Synchronize edited signing parameters back to JSON/URL source, preserve JSON types and URL sections, support quoted signature literals and a custom-constant picker, and copy hash results on double-click.
