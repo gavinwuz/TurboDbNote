@@ -126,6 +126,18 @@ pub struct ScriptView {
 }
 impl EventEmitter<ScriptEvent> for ScriptView {}
 impl ScriptView {
+    pub(crate) fn page_search_tables(&self, cx: &App) -> Vec<Entity<crate::table_view::TableView>> {
+        self.results.read(cx).page_search_tables()
+    }
+    pub(crate) fn page_search_show_table(
+        &mut self,
+        table: &Entity<crate::table_view::TableView>,
+        cx: &mut Context<Self>,
+    ) {
+        self.results
+            .update(cx, |results, cx| results.page_search_show_table(table, cx));
+        cx.notify();
+    }
     pub fn note_scroll_handles(&self, cx: &App) -> Vec<ScrollHandle> {
         self.results.read(cx).note_scroll_handles(cx)
     }

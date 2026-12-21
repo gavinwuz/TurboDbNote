@@ -74,9 +74,11 @@ struct CopySelection {
     columns: std::collections::BTreeSet<usize>,
     anchor: Option<(usize, usize)>,
     all: bool,
+    rectangle: Option<((usize, usize), (usize, usize))>,
 }
 pub struct TableView {
     copy_selection: CopySelection,
+    rectangle_dragged: bool,
     _lifetime: crate::lifecycle::Guard,
     cards: Vec<workbench::Object>,
     cards_more: bool,
@@ -163,6 +165,54 @@ pub struct TableView {
     changes: BTreeMap<usize, Change>,
     insert_count: usize,
     committing: bool,
+}
+impl TableView {
+    pub(crate) fn page_search_matches(&self, query: &str) -> Vec<(usize, usize)> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let data = self.display_rows();
+        let headers = data.columns.iter().enumerate().filter_map(|(c, name)| {
+            name.to_lowercase()
+                .contains(query)
+                .then_some((usize::MAX, c))
+        });
+        headers
+            .chain(data.values.iter().enumerate().flat_map(|(r, row)| {
+                row.iter().enumerate().filter_map(move |(c, v)| {
+                    v.as_ref()
+                        .filter(|v| v.to_lowercase().contains(query))
+                        .map(|_| (r, c))
+                })
+            }))
+            .take(10000)
+            .collect()
+    }
+    pub(crate) fn page_search_reveal(
+        &mut self,
+        row: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if row == usize::MAX {
+            self.copy_selection = CopySelection {
+                columns: [col].into_iter().collect(),
+                ..Default::default()
+            };
+            self.focus.focus(window);
+            self.sync_grid(cx);
+        } else {
+            self.select_cell(row, col, window, cx);
+        }
+        self.grid_state.update(cx, |table, cx| {
+            if row != usize::MAX {
+                table.scroll_to_row(row, cx);
+            }
+            table.scroll_to_col(col + 1, cx);
+        });
+        cx.notify();
+    }
 }
 impl TableView {
     pub(crate) fn release_display_caches(&mut self, cx: &mut Context<Self>) {
@@ -514,6 +564,7 @@ impl TableView {
         });
         Self {
             copy_selection: Default::default(),
+            rectangle_dragged: false,
             cards: vec![],
             cards_more: false,
             cards_offset: 0,
@@ -1398,14 +1449,18 @@ impl TableView {
     fn copy_selection_tsv(&self, cx: &mut App) {
         let data = self.display_rows();
         let selection = &self.copy_selection;
-        let rows = if selection.all || !selection.columns.is_empty() {
+        let rows = if let Some((a, b)) = selection.rectangle {
+            (a.0.min(b.0)..=a.0.max(b.0)).collect::<Vec<_>>()
+        } else if selection.all || !selection.columns.is_empty() {
             (0..data.values.len()).collect::<Vec<_>>()
         } else if !selection.rows.is_empty() {
             selection.rows.iter().copied().collect()
         } else {
             self.selected.map(|(r, _)| vec![r]).unwrap_or_default()
         };
-        let columns = if selection.all || !selection.rows.is_empty() {
+        let columns = if let Some((a, b)) = selection.rectangle {
+            (a.1.min(b.1)..=a.1.max(b.1)).collect::<Vec<_>>()
+        } else if selection.all || !selection.rows.is_empty() {
             (0..data.columns.len()).collect::<Vec<_>>()
         } else if !selection.columns.is_empty() {
             selection.columns.iter().copied().collect()
@@ -1440,8 +1495,29 @@ impl TableView {
             crate::feedback::error(t(cx, "grid.copy.too_large"), cx);
             return;
         }
+        if text.is_empty() {
+            return;
+        }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         crate::feedback::success(t(cx, "feedback.copied"), cx);
+    }
+    fn select_rectangle(
+        &mut self,
+        anchor: (usize, usize),
+        end: (usize, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rectangle_dragged = anchor != end;
+        self.copy_selection = CopySelection {
+            anchor: Some(anchor),
+            rectangle: Some((anchor, end)),
+            ..Default::default()
+        };
+        self.selected = Some(end);
+        self.focus.focus(window);
+        self.sync_grid(cx);
+        cx.notify();
     }
     fn select_cell(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.mongo.is_some() && !self.select_mongo_node(row, col, cx) {
@@ -2459,6 +2535,25 @@ impl TableView {
     }
 }
 impl TableView {
+    fn grid_copy_action(
+        &mut self,
+        _: &gpui_component::input::Copy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus.is_focused(window)
+            || self
+                .grid_state
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        {
+            self.copy_selection_tsv(cx);
+            cx.stop_propagation();
+        } else {
+            cx.propagate();
+        }
+    }
     fn grid_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus.is_focused(window)
             && !self
@@ -2495,6 +2590,12 @@ impl TableView {
             cx.stop_propagation();
             return;
         }
+        if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            self.copy_selection = Default::default();
+            self.sync_grid(cx);
+            cx.stop_propagation();
+            return;
+        }
         let Some((row, col)) = self.selected else {
             return;
         };
@@ -2515,7 +2616,12 @@ impl TableView {
             "down" => ((row + 1).min(rows - 1), col),
             _ => return,
         };
-        self.select_cell(next.0, next.1, window, cx);
+        if event.keystroke.modifiers.shift {
+            let anchor = self.copy_selection.anchor.unwrap_or((row, col));
+            self.select_rectangle(anchor, next, window, cx);
+        } else {
+            self.select_cell(next.0, next.1, window, cx);
+        }
         self.grid_state.update(cx, |table, cx| {
             if !table.visible_range().rows().contains(&next.0) {
                 table.scroll_to_row(next.0, cx);
@@ -2534,7 +2640,9 @@ impl TableView {
                 .min_h_0()
                 .gap_2()
                 .p_2()
-                .on_key_down(cx.listener(Self::grid_key))
+                .track_focus(&self.focus)
+                .capture_action(cx.listener(Self::grid_copy_action))
+                .capture_key_down(cx.listener(Self::grid_key))
                 .when(self.notebook.is_none(), |body| {
                     body.child(
                         div()
@@ -2636,7 +2744,9 @@ impl TableView {
             .min_h_0()
             .p_2()
             .gap_2()
-            .on_key_down(cx.listener(Self::grid_key));
+            .track_focus(&self.focus)
+            .capture_action(cx.listener(Self::grid_copy_action))
+            .capture_key_down(cx.listener(Self::grid_key));
         if self.query_controls() {
             body = body.child(self.filter_bar(cx));
         }
@@ -2653,7 +2763,9 @@ impl TableView {
             .min_h_0()
             .p_3()
             .gap_2()
-            .on_key_down(cx.listener(Self::grid_key))
+            .track_focus(&self.focus)
+            .capture_action(cx.listener(Self::grid_copy_action))
+            .capture_key_down(cx.listener(Self::grid_key))
             .when(mode != Mode::Grid, |body| {
                 body.child(
                     div()

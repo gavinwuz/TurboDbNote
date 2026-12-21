@@ -422,8 +422,32 @@ impl Tools {
                             .ghost()
                             .icon(IconName::Plus)
                             .label(t(cx, "tools.sign_pick"))
-                            .disabled(parameters.is_empty())
-                            .dropdown_menu(move |mut menu, _, _| {
+                            .dropdown_menu(move |mut menu, _, cx| {
+                                let constant_owner = owner.clone();
+                                menu = menu.item(PopupMenuItem::new(t(cx, "tools.sign_constant")).on_click(move |_, window, cx| {
+                                    let owner = constant_owner.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let input = cx.new(|cx| InputState::new(window, cx));
+                                        window.open_dialog(cx, move |dialog, _, cx| {
+                                            let input = input.clone();
+                                            let owner = owner.clone();
+                                            dialog.title(t(cx, "tools.sign_constant"))
+                                                .child(Input::new(&input).cleanable(true).w_full())
+                                                .footer(move |_, _, _, cx| {
+                                                    let input = input.clone(); let owner = owner.clone();
+                                                    vec![crate::feedback::actions()
+                                                        .child(crate::feedback::close_button(cx))
+                                                        .child(Button::new("insert-sign-constant").primary().label(t(cx, "feedback.confirm"))
+                                                            .on_click(move |_, window, cx| {
+                                                                let value = input.read(cx).value().to_string();
+                                                                let literal = serde_json::to_string(&value).unwrap_or_default();
+                                                                window.close_dialog(cx);
+                                                                let _ = owner.update(cx, |this,cx| this.append_sign_parameter(&literal,window,cx));
+                                                            })).into_any_element()]
+                                                })
+                                        });
+                                    });
+                                })).separator();
                                 for parameter in &parameters {
                                     let owner = owner.clone();
                                     let parameter = parameter.clone();

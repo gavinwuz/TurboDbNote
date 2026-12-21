@@ -25,6 +25,20 @@ pub(super) struct GridDelegate {
     previews: std::collections::HashMap<(usize, usize), SharedString>,
     preview_order: std::collections::VecDeque<(usize, usize)>,
 }
+#[derive(Clone)]
+struct GridSelectionDrag {
+    owner: gpui::WeakEntity<crate::table_view::TableView>,
+    anchor: (usize, usize),
+}
+impl gpui::Render for GridSelectionDrag {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        gpui::div()
+    }
+}
 impl GridDelegate {
     pub(super) fn release_display_caches(&mut self) {
         self.previews = Default::default();
@@ -534,7 +548,12 @@ impl TableDelegate for GridDelegate {
             .and_then(|owner| owner.upgrade())
             .is_some_and(|owner| {
                 let view = owner.read(cx);
-                view.copy_selection.all
+                view.copy_selection.rectangle.is_some_and(|(a, b)| {
+                    row >= a.0.min(b.0)
+                        && row <= a.0.max(b.0)
+                        && col >= a.1.min(b.1)
+                        && col <= a.1.max(b.1)
+                }) || view.copy_selection.all
                     || view.copy_selection.rows.contains(&row)
                     || view.copy_selection.columns.contains(&col)
             });
@@ -556,6 +575,8 @@ impl TableDelegate for GridDelegate {
                         })
                 });
         let related = self.highlight && self.selection.is_some_and(|(r, c)| r == row || c == col);
+        let drag_owner = owner.clone();
+        let move_owner = owner.clone();
         let cell = div()
             .id(("data-cell", row * 513 + index))
             .size_full()
@@ -588,10 +609,50 @@ impl TableDelegate for GridDelegate {
                 el.text_color(cx.theme().muted_foreground)
             })
             .child(text)
+            .on_drag_move(
+                move |event: &gpui::DragMoveEvent<GridSelectionDrag>, window, cx| {
+                    let drag = event.drag(cx);
+                    if let Some(owner) = &move_owner {
+                        if owner.entity_id() != drag.owner.entity_id() {
+                            return;
+                        }
+                        let anchor = drag.anchor;
+                        let _ = owner.update(cx, |this, cx| {
+                            this.select_rectangle(anchor, (row, col), window, cx)
+                        });
+                    }
+                },
+            )
+            .when(drag_owner.is_some(), |el| {
+                el.on_drag(
+                    GridSelectionDrag {
+                        owner: drag_owner.clone().unwrap(),
+                        anchor: (row, col),
+                    },
+                    |drag, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| drag.clone())
+                    },
+                )
+            })
             .on_click(move |event, window, cx| {
                 if let Some(owner) = &owner {
                     let _ = owner.update(cx, |this, cx| {
-                        this.select_cell(row, col, window, cx);
+                        if this.rectangle_dragged {
+                            this.rectangle_dragged = false;
+                            this.focus.focus(window);
+                            return;
+                        }
+                        if event.modifiers().shift {
+                            let anchor = this
+                                .copy_selection
+                                .anchor
+                                .or(this.selected)
+                                .unwrap_or((row, col));
+                            this.select_rectangle(anchor, (row, col), window, cx);
+                        } else {
+                            this.select_cell(row, col, window, cx);
+                        }
                         if event.click_count() == 2 {
                             this.edit_cell(row, col, window, cx);
                         }

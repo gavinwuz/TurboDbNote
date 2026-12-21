@@ -905,61 +905,9 @@ impl Workspace {
                 self.keep_in_tray(window, cx);
                 return false;
             }
-            let owner = cx.entity().downgrade();
-            window.open_dialog(cx, move |dialog, _, cx| {
-                let exit = owner.clone();
-                let keep = owner.clone();
-                dialog
-                    .title(t(cx, "app.close.title"))
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_start()
-                            .gap_3()
-                            .child(Icon::new(IconName::Info))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .child(t(cx, "app.close.description")),
-                            ),
-                    )
-                    .footer(move |_, _, _, cx| {
-                        let exit = exit.clone();
-                        let keep = keep.clone();
-                        vec![
-                            crate::feedback::footer_actions()
-                                .child(
-                                    crate::feedback::close_button(cx)
-                                        .label(t(cx, "app.close.cancel")),
-                                )
-                                .child(
-                                    Button::new("app-exit")
-                                        .icon(IconName::Close)
-                                        .label(t(cx, "app.close.exit"))
-                                        .on_click(move |_, window, cx| {
-                                            window.close_dialog(cx);
-                                            let _ = exit.update(cx, |this, cx| {
-                                                this.exit_application(window, cx)
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("app-keep-tray")
-                                        .primary()
-                                        .icon(IconName::PanelBottom)
-                                        .label(t(cx, "app.close.tray"))
-                                        .on_click(move |_, window, cx| {
-                                            window.close_dialog(cx);
-                                            let _ = keep.update(cx, |this, cx| {
-                                                this.keep_in_tray(window, cx)
-                                            });
-                                        }),
-                                ),
-                        ]
-                    })
-            });
+            // The saved preference decides tray vs exit. prepare_close remains the
+            // single source of truth for unsaved drafts, running work and flushes.
+            self.exit_application(window, cx);
             false
         }
     }
@@ -1080,6 +1028,36 @@ impl Workspace {
         .detach();
     }
 
+    fn locate_pending_notes(
+        &mut self,
+        names: Option<&[String]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let pending: Vec<_> = self
+            .note_panels
+            .iter()
+            .filter(|(name, note)| {
+                names.is_none_or(|names| names.contains(name))
+                    && (note.read(cx).pending() || note.read(cx).running(cx))
+            })
+            .map(|(name, note)| (name.clone(), note.clone()))
+            .collect();
+        let mut labels = Vec::new();
+        for (_, note) in &pending {
+            labels.push(note.update(cx, |note, cx| note.close_location(cx)));
+        }
+        if let Some((name, _)) = pending.first() {
+            self.activate_center(name, cx);
+            if let Some(panel) = self.panel_for(name, cx) {
+                let id = panel.view().entity_id();
+                self.center_tabs
+                    .update(cx, |tabs, cx| tabs.select_panel(id, window, cx));
+            }
+            cx.notify();
+        }
+        labels.join("\n")
+    }
     pub fn prepare_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self
             .permission_panels
@@ -1180,16 +1158,21 @@ impl Workspace {
                     .note_autosave
             {
                 let view = cx.entity().downgrade();
-                crate::feedback::confirm_labels(
-                    t(cx, "notes.close_title"),
+                let locations = self.locate_pending_notes(None, window, cx);
+                let message = format!(
+                    "{}\n\n{locations}",
                     t(
                         cx,
                         if running {
                             "notes.close_running"
                         } else {
                             "notes.close_dirty"
-                        },
-                    ),
+                        }
+                    )
+                );
+                crate::feedback::confirm_labels(
+                    t(cx, "notes.close_title"),
+                    message,
                     t(cx, "dbwork.draft.keep"),
                     t(cx, "notes.save_close"),
                     window,
@@ -1587,16 +1570,21 @@ impl Workspace {
             {
                 let view = cx.entity().downgrade();
                 let names = names.to_vec();
-                crate::feedback::confirm_labels(
-                    t(cx, "notes.close_title"),
+                let locations = self.locate_pending_notes(Some(&names), window, cx);
+                let message = format!(
+                    "{}\n\n{locations}",
                     t(
                         cx,
                         if has_running {
                             "notes.close_running"
                         } else {
                             "notes.close_dirty"
-                        },
-                    ),
+                        }
+                    )
+                );
+                crate::feedback::confirm_labels(
+                    t(cx, "notes.close_title"),
+                    message,
                     t(cx, "dbwork.draft.keep"),
                     t(cx, "notes.save_close"),
                     window,
@@ -1778,6 +1766,18 @@ impl Workspace {
         } else {
             return;
         };
+        // Activating a page follows its context without changing the user's layout.
+        if section == NavigationSection::Notes
+            && (!self.visibility(cx)[0] || self.focus_snapshot.is_some())
+        {
+            if self.navigation_section != section {
+                self.navigation_section = section;
+                self.navigation
+                    .update(cx, |panel, cx| panel.show_notes(self.notes.clone(), cx));
+                cx.notify();
+            }
+            return;
+        }
         self.show_navigation(section, false, window, cx);
     }
 
@@ -1951,6 +1951,21 @@ impl Render for Workspace {
                     }
                 }),
             );
+        let unsaved_count = self
+            .note_panels
+            .values()
+            .filter(|note| note.read(cx).unsaved(cx))
+            .count()
+            + self
+                .table_panels
+                .values()
+                .filter(|table| table.read(cx).staged() || table.read(cx).mongo_unsaved())
+                .count()
+            + self
+                .permission_panels
+                .values()
+                .filter(|panel| panel.read(cx).dirty())
+                .count();
         let header = div()
             .h_flex()
             .h_full()
@@ -1970,6 +1985,15 @@ impl Render for Workspace {
                     .text_size(rems(crate::typography::BODY))
                     .child("TurboDBNote"),
             )
+            .when(unsaved_count > 0, |header| {
+                header.child(div().text_sm().text_color(cx.theme().warning).child(
+                    crate::locale::tr(
+                        cx,
+                        "app.unsaved_count",
+                        &[("count", &unsaved_count.to_string())],
+                    ),
+                ))
+            })
             .child(
                 icon_button("left", IconName::PanelLeft, "workspace.sidebar.toggle", cx)
                     .selected(left)

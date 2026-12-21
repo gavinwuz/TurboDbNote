@@ -1312,6 +1312,21 @@ impl Tools {
                                         .rounded_md()
                                         .font_family(cx.theme().mono_font_family.clone())
                                         .overflow_hidden()
+                                        .id(("hash-result", index))
+                                        .on_click(cx.listener(
+                                            move |this, event: &gpui::ClickEvent, _, cx| {
+                                                if event.click_count() == 2
+                                                    && !this.busy
+                                                    && let Some(digest) = this
+                                                        .hashes
+                                                        .get(index)
+                                                        .filter(|text| !text.is_empty())
+                                                {
+                                                    copy_tool_text(digest.clone(), cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
                                         .child(digest.cloned().unwrap_or_default()),
                                 )
                                 .child(

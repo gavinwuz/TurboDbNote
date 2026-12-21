@@ -283,3 +283,86 @@ mod tests {
         );
     }
 }
+
+/// Rebuild an extracted source without changing parameter order or JSON scalar types.
+pub fn sync_values(source: &str, original: &str, rows: &[Parameter]) -> Result<String, String> {
+    let old = extract(source, original)?;
+    if old.len() != rows.len() {
+        return Err(invalid());
+    }
+    if source == "JSON" {
+        let mut fields = Vec::new();
+        for row in rows {
+            let value = if row.kind == "string" {
+                serde_json::to_string(&row.value).map_err(|_| invalid())?
+            } else {
+                let parsed: Box<serde_json::value::RawValue> =
+                    serde_json::from_str(&row.value).map_err(|_| invalid())?;
+                let check = extract("JSON", &format!("{{\"v\":{}}}", parsed.get()))?;
+                if check[0].kind != row.kind {
+                    return Err(invalid());
+                }
+                parsed.get().to_owned()
+            };
+            fields.push(format!(
+                "{}: {}",
+                serde_json::to_string(&row.name).map_err(|_| invalid())?,
+                value
+            ));
+        }
+        return Ok(format!("{{\n  {}\n}}", fields.join(",\n  ")));
+    }
+    if source == "URL" {
+        let mut index = 0;
+        let mut parts = Vec::new();
+        for part in original.splitn(2, '#') {
+            if let Some((prefix, query)) = part.split_once('?') {
+                let count = form(query)?.len();
+                let values = rows[index..index + count]
+                    .iter()
+                    .map(|row| {
+                        format!(
+                            "{}={}",
+                            super::url_encode(&row.name),
+                            super::url_encode(&row.value)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("&");
+                parts.push(format!("{prefix}?{values}"));
+                index += count;
+            } else {
+                parts.push(part.to_owned());
+            }
+        }
+        return Ok(parts.join("#"));
+    }
+    Err(invalid())
+}
+
+#[cfg(test)]
+mod sync_tests {
+    #[test]
+    fn edits_preserve_types_and_url_sections() {
+        let original = r#"{"n":9007199254740993,"s":"old"}"#;
+        let mut rows = super::extract("JSON", original).unwrap();
+        rows[1].value = "new\nvalue".into();
+        let synced = super::sync_values("JSON", original, &rows).unwrap();
+        assert!(synced.contains("9007199254740993"));
+        assert_eq!(
+            super::extract("JSON", &synced).unwrap()[1].value,
+            "new\nvalue"
+        );
+        rows[0].value = "invalid".into();
+        assert!(super::sync_values("JSON", original, &rows).is_err());
+        let url = "https://example.test/?a=1#/route?a=2&empty=";
+        let mut rows = super::extract("URL", url).unwrap();
+        rows[1].value = "a+b &中文".into();
+        let synced = super::sync_values("URL", url, &rows).unwrap();
+        assert!(synced.starts_with("https://example.test/?a=1#/route?"));
+        assert_eq!(
+            super::extract("URL", &synced).unwrap()[1].value,
+            rows[1].value
+        );
+    }
+}

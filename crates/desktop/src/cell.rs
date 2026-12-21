@@ -76,6 +76,11 @@ pub struct BatchScope {
 pub struct CellView {
     _lifetime: crate::lifecycle::Guard,
     query_only: bool,
+    page_search_highlight: Option<(String, std::ops::Range<usize>)>,
+    page_search_script: Vec<(String, std::ops::Range<usize>)>,
+    page_search_job: Option<Task<()>>,
+    page_search_epoch: u64,
+    page_search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     note_path: std::path::PathBuf,
     batch_view: Option<Entity<crate::script_cell::ScriptView>>,
     batch_preparing: Option<Task<()>>,
@@ -190,6 +195,177 @@ fn drop_sql_split(drag: &SqlSplitDrag, window: &mut Window, cx: &mut App) {
         cx.notify();
     });
 }
+#[derive(Clone)]
+pub(crate) enum PageSearchHit {
+    Source(usize),
+    Script(usize),
+    Table(Entity<crate::table_view::TableView>, usize, usize),
+}
+impl CellView {
+    pub(crate) fn page_search_matches(&self, query: &str, cx: &App) -> Vec<PageSearchHit> {
+        let source = self.page_search_source(cx);
+        let mut hits: Vec<_> = search_ranges(&source, query)
+            .into_iter()
+            .map(|r| PageSearchHit::Source(r.start))
+            .collect();
+        if let Some(results) = &self.results {
+            hits.extend(
+                results
+                    .read(cx)
+                    .page_search_matches(query)
+                    .into_iter()
+                    .map(|(r, c)| PageSearchHit::Table(results.clone(), r, c)),
+            );
+        }
+        for script in self.script.iter().chain(self.batch_view.iter()) {
+            for table in script.read(cx).page_search_tables(cx) {
+                hits.extend(
+                    table
+                        .read(cx)
+                        .page_search_matches(query)
+                        .into_iter()
+                        .map(|(r, c)| PageSearchHit::Table(table.clone(), r, c)),
+                );
+            }
+        }
+        hits.extend((0..self.page_search_script.len()).map(PageSearchHit::Script));
+        hits.truncate(10000);
+        hits
+    }
+    fn page_search_source(&self, cx: &App) -> String {
+        if let Some(task) = &self.task_list {
+            return task.read(cx).text();
+        }
+        let mut source = self.editor.read(cx).value().to_string();
+        let title = self.title.read(cx).value();
+        if !title.is_empty() {
+            source.push('\n');
+            source.push_str(&title);
+        }
+        source
+    }
+    pub(crate) fn page_search_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.page_search_highlight = None;
+        self.page_search_script.clear();
+        self.page_search_epoch += 1;
+        self.page_search_job = None;
+        if let Some(cancel) = self.page_search_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let CellContent::SqlScript { script, .. } = &self.cell.content else {
+            cx.notify();
+            return;
+        };
+        if query.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Some(parent) = self.note_path.parent() else {
+            return;
+        };
+        let path = parent
+            .join(".turbodbnote-scripts")
+            .join(format!("{}.sql", script.source_hash));
+        let query = query.to_owned();
+        let epoch = self.page_search_epoch;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.page_search_cancel = Some(cancel.clone());
+        let work = cx.background_executor().spawn(async move {
+            use std::io::{BufRead, BufReader};
+            let mut hits = Vec::new();
+            let Ok(file) = std::fs::File::open(path) else {
+                return hits;
+            };
+            for line in BufReader::new(file).lines() {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(line) = line else {
+                    break;
+                };
+                for range in search_ranges(&line, &query) {
+                    // Bounded context avoids retaining entire long INSERT statements.
+                    let start = line[..range.start]
+                        .char_indices()
+                        .rev()
+                        .nth(80)
+                        .map_or(0, |(i, _)| i);
+                    let end = line[range.end..]
+                        .char_indices()
+                        .nth(80)
+                        .map_or(line.len(), |(i, _)| range.end + i);
+                    hits.push((
+                        line[start..end].to_owned(),
+                        range.start - start..range.end - start,
+                    ));
+                    if hits.len() == 10000 {
+                        return hits;
+                    }
+                }
+            }
+            hits
+        });
+        self.page_search_job = Some(cx.spawn(async move |owner, cx| {
+            let hits = work.await;
+            let _ = owner.update(cx, |this, cx| {
+                if this.page_search_epoch == epoch {
+                    this.page_search_script = hits;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+    pub(crate) fn page_search_clear(&mut self, cx: &mut Context<Self>) {
+        self.page_search_highlight = None;
+        cx.notify();
+    }
+    pub(crate) fn page_search_reveal(
+        &mut self,
+        hit: PageSearchHit,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.collapsed = false;
+        if let PageSearchHit::Script(index) = hit {
+            self.page_search_highlight = self.page_search_script.get(index).cloned();
+            cx.notify();
+            return;
+        }
+        if let PageSearchHit::Table(table, r, c) = hit {
+            self.page_search_highlight = None;
+            for script in self.script.iter().chain(self.batch_view.iter()) {
+                script.update(cx, |script, cx| script.page_search_show_table(&table, cx));
+            }
+            table.update(cx, |table, cx| table.page_search_reveal(r, c, window, cx));
+        } else if let PageSearchHit::Source(offset) = hit {
+            let source = self.page_search_source(cx);
+            if let Some(range) = search_ranges(&source, query)
+                .into_iter()
+                .find(|r| r.start == offset)
+            {
+                if self.editing {
+                    self.editor.update(cx, |input, cx| {
+                        if range.end <= input.value().len() {
+                            input.select_byte_range(range.clone(), window, cx);
+                        }
+                    });
+                }
+                // Keep the reader intact; show the exact occurrence in a highlighted context line.
+                let start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                let end = source[range.end..]
+                    .find('\n')
+                    .map_or(source.len(), |i| range.end + i);
+                self.page_search_highlight = Some((
+                    source[start..end].to_owned(),
+                    range.start - start..range.end - start,
+                ));
+            }
+        }
+        cx.notify();
+    }
+}
 impl CellView {
     pub(crate) fn note_scroll_handles(&self, cx: &App) -> Vec<ScrollHandle> {
         let mut handles = vec![self.toolbar_scroll.clone()];
@@ -210,6 +386,10 @@ impl CellView {
             handles.extend(document.read(cx).note_scroll_handles());
         }
         handles
+    }
+    pub(crate) fn reveal_close_location(&mut self, cx: &mut Context<Self>) {
+        self.collapsed = false;
+        cx.notify();
     }
     pub(crate) fn reading_focused(&self, window: &Window, cx: &App) -> bool {
         !self.editing && self.focus.contains_focused(window, cx)
@@ -569,6 +749,11 @@ impl CellView {
             database_names: vec![],
             picker_context: None,
             reading: None,
+            page_search_highlight: None,
+            page_search_script: Vec::new(),
+            page_search_job: None,
+            page_search_epoch: 0,
+            page_search_cancel: None,
             discovery: None,
             discovery_generation: 0,
             discovery_snapshot: None,
@@ -964,6 +1149,11 @@ impl CellView {
                             }),
                     ),
             )
+            .when_some(self.page_search_highlight.clone(), |el, (text, range)| {
+                el.child(div().whitespace_normal().p_1().child(StyledText::new(text).with_highlights([(range, HighlightStyle {
+                    background_color: Some(cx.theme().warning.opacity(0.45)), ..Default::default()
+                })])))
+            })
             .when(!self.collapsed, |el| {
                 el.child(self.script.as_ref().unwrap().clone())
             })
@@ -3346,6 +3536,23 @@ impl Render for CellView {
                     cx.stop_propagation();
                 }
             }));
+        if let Some((text, range)) = &self.page_search_highlight {
+            body = body.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .p_1()
+                    .bg(cx.theme().accent.opacity(0.15))
+                    .child(StyledText::new(text.clone()).with_highlights([(
+                        range.clone(),
+                        HighlightStyle {
+                            background_color: Some(cx.theme().warning.opacity(0.45)),
+                            ..Default::default()
+                        },
+                    )])),
+            );
+        }
         if self.collapsed {
             let label = self.title.read(cx).value();
             let label = if label.trim().is_empty() {
@@ -4282,5 +4489,56 @@ mod deferred_snapshot_tests {
                 _ => panic!("Snapshot changed cell kind"),
             }
         }
+    }
+}
+
+fn search_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let folded = text.to_lowercase();
+    let query = query.to_lowercase();
+    let mut matches = folded
+        .match_indices(&query)
+        .take(10000)
+        .map(|(start, found)| start..start + found.len())
+        .peekable();
+    let mut result = Vec::new();
+    let mut folded_start = 0;
+    let mut original_start = 0;
+    for (start, ch) in text.char_indices() {
+        let folded_end = folded_start + ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        while let Some(found) = matches.peek() {
+            if found.start >= folded_end {
+                break;
+            }
+            if found.start >= folded_start {
+                original_start = start;
+            }
+            if found.end > folded_end {
+                break;
+            }
+            result.push(original_start..start + ch.len_utf8());
+            matches.next();
+        }
+        if matches.peek().is_none() {
+            break;
+        }
+        folded_start = folded_end;
+    }
+    result
+}
+#[cfg(test)]
+mod page_search_tests {
+    #[test]
+    fn repeated_unicode_matches_keep_original_offsets() {
+        let text = "中文 Game game İ";
+        let ranges = super::search_ranges(text, "GAME");
+        assert_eq!(
+            ranges.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(),
+            ["Game", "game"]
+        );
+        assert_eq!(&text[super::search_ranges(text, "i")[0].clone()], "İ");
+        assert!(super::search_ranges(text, "").is_empty());
     }
 }

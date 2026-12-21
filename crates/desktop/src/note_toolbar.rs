@@ -157,6 +157,55 @@ impl NoteView {
                     .min_w(px(700.))
                     .child(self.toolbar_actions(cx))
                     .child(self.toolbar_scope(window, cx))
+                    .when(self.page_search_open, |bar| {
+                        bar.child(Input::new(&self.page_search).cleanable(true).w(px(180.)))
+                            .child(div().text_sm().child(format!(
+                                "{}/{}",
+                                self.page_search_cursor.map_or(0, |i| i + 1),
+                                self.page_search_count(cx)
+                            )))
+                            .child(
+                                crate::assets::note_tool("note-page-search")
+                                    .icon(IconName::Search)
+                                    .tooltip(t(cx, "notes.page_search"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.page_search_open = !this.page_search_open;
+                                        if this.page_search_open {
+                                            this.page_search
+                                                .update(cx, |s, cx| s.focus(window, cx));
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("page-search-previous")
+                                    .ghost()
+                                    .icon(IconName::ChevronUp)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.page_search_next(true, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("page-search-next")
+                                    .ghost()
+                                    .icon(IconName::ChevronDown)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.page_search_next(false, window, cx)
+                                    })),
+                            )
+                    })
+                    .when(!self.page_search_open, |bar| {
+                        bar.child(
+                            crate::assets::note_tool("note-page-search-closed")
+                                .icon(IconName::Search)
+                                .tooltip(t(cx, "notes.page_search"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.page_search_open = true;
+                                    this.page_search.update(cx, |s, cx| s.focus(window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(self.access_control(cx)),
             )
             .child(
@@ -670,6 +719,7 @@ impl NoteView {
         });
     }
     pub(super) fn render_tab_for(&self, view_key: &str, cx: &Context<Self>) -> AnyElement {
+        let unsaved = self.unsaved(cx);
         let status = if !self.error.is_empty() {
             self.error.clone()
         } else {
@@ -677,7 +727,7 @@ impl NoteView {
                 cx,
                 if self.saving {
                     "notes.saving"
-                } else if self.dirty() {
+                } else if unsaved {
                     "common.status.unsaved"
                 } else {
                     "notes.saved"
@@ -728,6 +778,9 @@ impl NoteView {
         .w_full()
         .min_w_0()
         .gap_1()
+        .when(unsaved, |tab| {
+            tab.bg(cx.theme().warning.opacity(0.14)).rounded_sm()
+        })
         .child(crate::assets::note_icon(2, cx))
         .child(
             div()
@@ -737,7 +790,16 @@ impl NoteView {
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
-                .child(self.display_title(cx)),
+                .when(unsaved, |title| {
+                    title
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(cx.theme().warning)
+                })
+                .child(if unsaved {
+                    format!("* {}", self.display_title(cx)).into()
+                } else {
+                    self.display_title(cx)
+                }),
         )
         .child(div().size(px(7.)).rounded_full().bg(color))
         .tooltip(move |window, cx| {

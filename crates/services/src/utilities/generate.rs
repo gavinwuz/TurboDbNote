@@ -211,18 +211,45 @@ fn sign_parameters(
         return Err(SignError::InvalidRule);
     }
     let fields = fields.strip_suffix(')').ok_or(SignError::InvalidRule)?;
-    let fields: Vec<_> = fields.split(['+', ',']).map(str::trim).collect();
+    let mut parts = Vec::new();
+    let (mut quoted, mut escaped, mut start) = (false, false, 0);
+    for (index, ch) in fields.char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+        } else if ch == '"' {
+            quoted = true;
+        } else if matches!(ch, '+' | ',') {
+            parts.push(fields[start..index].trim());
+            start = index + 1;
+        }
+    }
+    if quoted {
+        return Err(SignError::InvalidRule);
+    }
+    parts.push(fields[start..].trim());
+    let fields = parts;
     if fields.len() > 100
-        || fields
-            .iter()
-            .any(|field| !field.eq_ignore_ascii_case("{signKey}") && !valid_parameter_name(field))
+        || fields.iter().any(|field| {
+            !field.eq_ignore_ascii_case("{signKey}")
+                && !valid_parameter_name(field)
+                && serde_json::from_str::<String>(field).is_err()
+        })
     {
         return Err(SignError::InvalidRule);
     }
 
     let mut text = String::new();
     for field in fields {
-        let value = if field.eq_ignore_ascii_case("{signKey}") {
+        let literal = serde_json::from_str::<String>(field).ok();
+        let value = if let Some(literal) = &literal {
+            literal.as_str()
+        } else if field.eq_ignore_ascii_case("{signKey}") {
             if key.is_empty() {
                 return Err(SignError::MissingKey);
             }
@@ -340,5 +367,50 @@ mod tests {
             sign_url(url, "MD5({signKey})", ""),
             Err(SignError::MissingKey)
         );
+    }
+}
+
+#[cfg(test)]
+mod literal_rule_tests {
+    #[test]
+    fn literals_keep_separators_and_unicode() {
+        let signature = super::sign_url(
+            "https://example.test/?a=x",
+            r#"MD5(a+"中文+fixed,part")"#,
+            "",
+        )
+        .unwrap();
+        let expected = super::hash_text(
+            "MD5",
+            "x中文+fixed,part",
+            "",
+            super::HashMode::Plain,
+            super::HashEncoding::Hex,
+        )
+        .unwrap();
+        assert_eq!(signature.digest, expected);
+        assert!(super::sign_url("https://example.test/?a=x", "MD5(a+\"unfinished)", "").is_err());
+    }
+}
+
+#[cfg(test)]
+mod exact_literal_regression {
+    #[test]
+    fn fields_accept_constant_with_and_without_key() {
+        let fields = || {
+            [
+                ("platform_id", "112"),
+                ("ActivityType", "35"),
+                ("Ticket", "123"),
+                ("Size", "20"),
+            ]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        };
+        for rule in [
+            r#"MD5(platform_id+"get_awards"+ActivityType+Ticket+Size)"#,
+            r#"MD5(platform_id+"get_awards"+ActivityType+Ticket+Size+{signKey})"#,
+        ] {
+            assert!(super::sign_fields(fields(), rule, "fixture-only").is_ok());
+        }
     }
 }

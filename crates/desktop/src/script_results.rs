@@ -144,6 +144,28 @@ pub struct ScriptResults {
     metadata_job: Option<(uuid::Uuid, Instant)>,
 }
 impl ScriptResults {
+    pub(crate) fn page_search_tables(&self) -> Vec<Entity<crate::table_view::TableView>> {
+        self.rowsets
+            .iter()
+            .map(|(_, table, ..)| table.clone())
+            .collect()
+    }
+    pub(crate) fn page_search_show_table(
+        &mut self,
+        table: &Entity<crate::table_view::TableView>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((number, ..)) = self
+            .rowsets
+            .iter()
+            .find(|(_, candidate, ..)| candidate == table)
+        {
+            self.active_rowset = Some(*number);
+            self.tab = 1;
+            self.shown = true;
+            cx.notify();
+        }
+    }
     pub(crate) fn has_pending_changes(&self, cx: &App) -> bool {
         self.rowsets
             .iter()

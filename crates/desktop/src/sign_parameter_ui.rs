@@ -43,6 +43,14 @@ impl Tools {
                                 output.update(cx, |s, cx| s.set_value("", window, cx))
                             });
                         });
+                        let handle = this.window;
+                        let owner = cx.entity().downgrade();
+                        cx.defer(move |cx| {
+                            let _ = handle.update(cx, |_, window, cx| {
+                                let _ =
+                                    owner.update(cx, |this, cx| this.sync_sign_source(window, cx));
+                            });
+                        });
                         cx.notify();
                     }
                 })
@@ -54,6 +62,30 @@ impl Tools {
             value,
             kind: p.kind,
             _subs: subs,
+        }
+    }
+    fn sync_sign_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let original = self.sign_url.read(cx).value().to_string();
+        if !self
+            .sign_extracted
+            .as_ref()
+            .is_some_and(|(kind, text)| kind == self.sign_source && text == &original)
+        {
+            return;
+        }
+        let rows: Vec<_> = self
+            .sign_params
+            .iter()
+            .map(|row| parser::Parameter {
+                name: row.name.read(cx).value().to_string(),
+                kind: row.kind.clone(),
+                value: row.value.read(cx).value().to_string(),
+            })
+            .collect();
+        if let Ok(text) = parser::sync_values(self.sign_source, &original, &rows) {
+            self.sign_url
+                .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+            self.sign_extracted = Some((self.sign_source.into(), text));
         }
     }
     fn apply_sign_parameters(

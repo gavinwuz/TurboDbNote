@@ -194,6 +194,8 @@ fn preview(rows: &Rows) -> (Vec<Line>, bool) {
     (lines, limited)
 }
 pub struct ResultDocument {
+    tree: Entity<crate::utilities::json_tree::JsonTree>,
+    tree_ready: bool,
     rows: Arc<Rows>,
     lines: Arc<Vec<Line>>,
     folded: HashSet<usize>,
@@ -221,6 +223,8 @@ impl ResultDocument {
     pub fn new(rows: Rows, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "result.search")));
         let mut this = Self {
+            tree: cx.new(crate::utilities::json_tree::JsonTree::new),
+            tree_ready: false,
             rows: Arc::new(Rows::default()),
             lines: Arc::default(),
             folded: HashSet::new(),
@@ -242,6 +246,7 @@ impl ResultDocument {
         this
     }
     pub fn set_rows(&mut self, rows: Rows, cx: &mut Context<Self>) {
+        self.tree_ready = false;
         self.rows = Arc::new(rows);
         self.revision += 1;
         self.loading = true;
@@ -258,6 +263,18 @@ impl ResultDocument {
             let _ = view.update(cx, |this, cx| {
                 if this.revision != revision {
                     return;
+                }
+                if !limited {
+                    let text = lines
+                        .iter()
+                        .map(|l| l.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let mut de = serde_json::Deserializer::from_str(&text);
+                    if serde::de::IgnoredAny::deserialize(&mut de).is_ok() && de.end().is_ok() {
+                        this.tree.update(cx, |tree, cx| tree.set_pretty(text, cx));
+                        this.tree_ready = true;
+                    }
                 }
                 this.width = lines
                     .iter()
@@ -413,6 +430,13 @@ impl ResultDocument {
 }
 impl Render for ResultDocument {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.tree_ready {
+            return div()
+                .size_full()
+                .min_h_0()
+                .child(self.tree.clone())
+                .into_any_element();
+        }
         let query = self.search.read(cx).value().to_lowercase();
         if self
             .visible
@@ -538,6 +562,7 @@ impl Render for ResultDocument {
                     }),
             )
             .child(self.render_lines(visible, cx))
+            .into_any_element()
     }
 }
 #[cfg(test)]

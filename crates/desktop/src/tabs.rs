@@ -610,12 +610,26 @@ fn opened_row(mut menu: PopupMenu, note: OpenNote, origin: &str, cx: &App) -> Po
                 .w(px(520.))
                 .min_w_0()
                 .text_sm()
+                .when(note.dirty, |row| {
+                    row.bg(cx.theme().warning.opacity(0.14)).rounded_sm()
+                })
                 .child(Icon::new(note.icon.clone()))
-                .child(div().flex_1().min_w_0().truncate().child(format!(
-                    "{}{}",
-                    if note.dirty { "● " } else { "" },
-                    note.title
-                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .when(note.dirty, |title| {
+                            title
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(cx.theme().warning)
+                        })
+                        .child(format!(
+                            "{}{}",
+                            if note.dirty { "* " } else { "" },
+                            note.title
+                        )),
+                )
                 .child(
                     div()
                         .w(px(110.))

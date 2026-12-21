@@ -40,6 +40,10 @@ pub enum NoteEvent {
     Ready,
 }
 pub struct NoteView {
+    page_search: Entity<InputState>,
+    page_search_open: bool,
+    page_search_cursor: Option<usize>,
+    last_changed_cell: Option<EntityId>,
     detached_windows: usize,
     _lifetime: crate::lifecycle::Guard,
     query_filter: Option<Entity<crate::table_view::TableView>>,
@@ -591,7 +595,32 @@ impl NoteView {
             cx.notify();
         });
         let cells = std::mem::take(&mut loaded.note.cells);
+        let page_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "notes.page_search")));
+        let search_subscription = cx.subscribe_in(
+            &page_search,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.page_search_cursor = None;
+                    let query = this.page_search.read(cx).value().to_string();
+                    for cell in &this.cells {
+                        cell.update(cx, |cell, cx| cell.page_search_query(&query, cx));
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary } => {
+                    this.page_search_next(*secondary, window, cx)
+                }
+                _ => {}
+            },
+        );
+        search_subscription.detach();
         let mut this = Self {
+            page_search,
+            page_search_open: false,
+            page_search_cursor: None,
+            last_changed_cell: None,
             _lifetime: crate::lifecycle::Guard::new(crate::lifecycle::Kind::NoteView),
             detached_windows: 0,
             key: format!("note-{}", loaded.note.id),
@@ -695,7 +724,10 @@ impl NoteView {
                     CellEvent::PermissionBlocked(advice) => {
                         this.permission_help(advice.clone(), id, cx)
                     }
-                    CellEvent::Changed => this.content_changed(cx),
+                    CellEvent::Changed => {
+                        this.last_changed_cell = Some(id);
+                        this.content_changed(cx);
+                    }
                     CellEvent::ReplaceSqlFile => this.import_sql_replace(Some(id), window, cx),
                     CellEvent::SqlAvailabilityChanged => cx.notify(),
                     CellEvent::SelectTarget => cx.defer_in(window, |this, window, cx| {
@@ -850,6 +882,55 @@ impl NoteView {
     pub fn display_title(&self, _: &App) -> SharedString {
         file_title(&self.path).into()
     }
+    fn page_search_count(&self, cx: &App) -> usize {
+        let query = self.page_search.read(cx).value().to_lowercase();
+        if query.is_empty() {
+            return 0;
+        }
+        self.cells
+            .iter()
+            .map(|cell| cell.read(cx).page_search_matches(&query, cx).len())
+            .sum::<usize>()
+            .min(10000)
+    }
+    fn page_search_next(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.page_search.read(cx).value().to_lowercase();
+        if query.is_empty() {
+            return;
+        }
+        let mut matches = Vec::new();
+        for (index, cell) in self.cells.iter().enumerate() {
+            if matches.len() >= 10000 {
+                break;
+            }
+            for hit in cell.read(cx).page_search_matches(&query, cx) {
+                matches.push((index, hit));
+                if matches.len() >= 10000 {
+                    break;
+                }
+            }
+        }
+        if matches.is_empty() {
+            crate::feedback::error(t(cx, "notes.page_search_empty"), cx);
+            return;
+        }
+        let cursor = match self.page_search_cursor {
+            Some(index) if back => (index + matches.len() - 1) % matches.len(),
+            Some(index) => (index + 1) % matches.len(),
+            None if back => matches.len() - 1,
+            None => 0,
+        };
+        self.page_search_cursor = Some(cursor);
+        for cell in &self.cells {
+            cell.update(cx, |cell, cx| cell.page_search_clear(cx));
+        }
+        let (index, hit) = matches[cursor].clone();
+        self.cell_list.scroll_to_reveal_item(index);
+        self.cells[index].update(cx, |cell, cx| {
+            cell.page_search_reveal(hit, &query, window, cx)
+        });
+        cx.notify();
+    }
     pub(crate) fn search_identity(&self, cx: &App) -> (String, String, String, bool) {
         let connection = self
             .note
@@ -861,7 +942,7 @@ impl NoteView {
             self.display_title(cx).to_string(),
             self.note.project.clone(),
             connection,
-            self.dirty(),
+            self.unsaved(cx),
         )
     }
     pub fn entry(&self, _cx: &App) -> Entry {
@@ -904,8 +985,39 @@ impl NoteView {
             || self.batch.is_some()
             || self.cells.iter().any(|cell| cell.read(cx).working(cx))
     }
+    pub(crate) fn close_location(&mut self, cx: &mut Context<Self>) -> String {
+        let index = self
+            .cells
+            .iter()
+            .position(|cell| cell.read(cx).working(cx) || cell.read(cx).result_pending(cx))
+            .or_else(|| {
+                self.last_changed_cell
+                    .and_then(|id| self.cells.iter().position(|cell| cell.entity_id() == id))
+            });
+        let name = self.display_title(cx).to_string();
+        if let Some(index) = index {
+            self.cell_list.scroll_to_reveal_item(index);
+            self.cells[index].update(cx, |cell, cx| cell.reveal_close_location(cx));
+            cx.notify();
+            crate::locale::tr(
+                cx,
+                "notes.close_location",
+                &[("file", &name), ("number", &(index + 1).to_string())],
+            )
+            .to_string()
+        } else {
+            name
+        }
+    }
     pub fn pending(&self) -> bool {
         self.dirty() || self.saving || self.picking
+    }
+    pub(crate) fn unsaved(&self, cx: &App) -> bool {
+        self.dirty()
+            || self
+                .cells
+                .iter()
+                .any(|cell| cell.read(cx).result_pending(cx))
     }
     pub fn running(&self, cx: &App) -> bool {
         self.batch.is_some()
