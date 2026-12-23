@@ -4,6 +4,9 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+- Send HTTP requests directly from Send without a second write-request confirmation; retain validation, in-flight guards and error feedback.
+- Separate built-in MySQL export duration from ordinary query timeouts. Add a persisted 60–86400 second export timeout (default six hours), preserving cancellation and atomic output publication. Runtime settings change only after successful persistence.
+
 ## [0.1.24] - 2026-12-21
 
 - Add active-Note search with match counts, reading-mode context highlighting and navigation across retained query results; fix Excel-compatible grid selection copying and success feedback.

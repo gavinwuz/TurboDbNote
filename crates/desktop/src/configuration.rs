@@ -27,7 +27,7 @@ pub struct Configuration {
     sidebar_layout_focus: FocusHandle,
     general: GeneralPreferences,
     database: DatabasePreferences,
-    timeout_fields: [Entity<InputState>; 2],
+    timeout_fields: [Entity<InputState>; 3],
     pub database_tab: usize,
     providers: Vec<ProviderPreferences>,
     extensions: Vec<AgentExtension>,
@@ -95,6 +95,12 @@ impl Configuration {
             ),
             input(
                 &prefs.database.execution_timeout_seconds.to_string(),
+                false,
+                window,
+                cx,
+            ),
+            input(
+                &prefs.database.export_timeout_seconds.to_string(),
                 false,
                 window,
                 cx,
@@ -212,6 +218,12 @@ impl Configuration {
             .trim()
             .parse()
             .unwrap_or(database.execution_timeout_seconds);
+        database.export_timeout_seconds = self.timeout_fields[2]
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(database.export_timeout_seconds);
         (general, providers, extensions, database)
     }
     pub fn reset_theme(&mut self, cx: &mut Context<Self>) {
@@ -251,6 +263,13 @@ impl Configuration {
                 .parse::<u64>()
                 .ok()
                 != Some(self.baseline.3.execution_timeout_seconds)
+            || self.timeout_fields[2]
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u64>()
+                .ok()
+                != Some(self.baseline.3.export_timeout_seconds)
     }
     fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let p = self
@@ -310,6 +329,9 @@ impl Configuration {
                 cx,
             )
         });
+        self.timeout_fields[2].update(cx, |field, cx| {
+            field.set_value(self.database.export_timeout_seconds.to_string(), window, cx)
+        });
         self.sync_fields(window, cx);
         cx.notify();
     }
@@ -357,7 +379,14 @@ impl Configuration {
             .is_some_and(|(connect, execution)| {
                 turbodbn_services::timeout_policy::Defaults { connect, execution }.valid()
             });
-        if !valid {
+        if !valid
+            || !self.timeout_fields[2]
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u64>()
+                .is_ok_and(|v| (60..=86400).contains(&v))
+        {
             self.status = "database.timeout.defaults_invalid".into();
             cx.notify();
             return false;
@@ -396,6 +425,9 @@ impl Configuration {
             }
             prefs.dark = Some(cx.theme().mode.is_dark());
             prefs.save()?;
+            turbodbn_services::timeout_policy::configure_export(
+                prefs.database.export_timeout_seconds,
+            );
             cx.set_global(prefs);
             cx.set_global(Locale::load(self.general.language.clone()));
             crate::locale::apply_font(cx);
@@ -594,6 +626,8 @@ impl Configuration {
                                 cx,
                                 if i == 0 {
                                     "database.timeout.connect"
+                                } else if i == 2 {
+                                    "database.timeout.export"
                                 } else {
                                     "database.timeout.execute"
                                 },
@@ -603,6 +637,8 @@ impl Configuration {
                                 !field.read(cx).value().trim().parse::<u64>().is_ok_and(|v| {
                                     if i == 0 {
                                         (1..=60).contains(&v)
+                                    } else if i == 2 {
+                                        (60..=86400).contains(&v)
                                     } else {
                                         (1..=turbodbn_core::timeouts::MAX_EXECUTION_SECONDS)
                                             .contains(&v)

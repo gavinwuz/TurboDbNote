@@ -115,6 +115,9 @@ fn main() {
         ));
         let events = cx.new(|_| tabs::TabEvents);
         cx.set_global(tabs::TabRouter(events, 1, vec![], vec![]));
+        turbodbn_services::timeout_policy::configure_export(
+            preferences.database.export_timeout_seconds,
+        );
         let _ =
             turbodbn_services::timeout_policy::configure(preferences.database.timeout_defaults());
         cx.set_global(preferences);

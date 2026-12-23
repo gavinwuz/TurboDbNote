@@ -83,6 +83,20 @@ pub(super) fn run<T>(
         }
     })
 }
+pub(super) fn run_export<T>(
+    c: &Control,
+    future: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    // Large built-in dumps are bounded by cancellation and the transaction snapshot.
+    // The normal query timeout (often 300s) is too short for a valid 179k+ row export.
+    runtime()?.block_on(async {
+        tokio::select! {
+            result = tokio::time::timeout(crate::timeout_policy::export_timeout(), future) => result.map_err(|_| "export.builtin.timeout".to_string())?,
+            _ = async { loop { tokio::time::sleep(Duration::from_millis(100)).await; if c.is_cancelled() { break; } } } => Err("export.builtin.cancelled".into()),
+        }
+    })
+}
+
 pub(super) fn preflight(e: &Endpoint, c: &Control) -> Result<String, String> {
     c.check()?;
     run(e, c, async {
@@ -105,7 +119,7 @@ pub(super) fn export(
     c: &Control,
     tx: &async_channel::Sender<Event>,
 ) -> Result<(), String> {
-    run(e, c, async {
+    run_export(c, async {
         let mut db = connect(e).await?;
         sqlx::raw_sql("SET time_zone='+00:00'")
             .execute(&mut db)

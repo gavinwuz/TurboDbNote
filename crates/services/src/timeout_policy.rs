@@ -49,6 +49,17 @@ impl crate::mysql::Profile {
         profile
     }
 }
+static EXPORT_SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(21600);
+pub fn configure_export(seconds: u64) {
+    EXPORT_SECONDS.store(
+        seconds.clamp(60, 86400),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+pub fn export_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(EXPORT_SECONDS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

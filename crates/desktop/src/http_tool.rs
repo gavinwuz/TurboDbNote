@@ -621,7 +621,7 @@ impl HttpTool {
             self.syncing = false;
         }
     }
-    fn confirm_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_checked(&mut self, cx: &mut Context<Self>) {
         if self.mode == "file"
             && self
                 .form
@@ -639,47 +639,7 @@ impl HttpTool {
             cx.notify();
             return;
         }
-        if matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
-            self.send(cx);
-            return;
-        }
-        let signature = self.request_signature(cx);
-        let owner = cx.entity().downgrade();
-        crate::feedback::confirm(
-            t(cx, "tools.http.confirm"),
-            t(cx, "tools.http.confirm_body"),
-            window,
-            cx,
-            move |_, cx| {
-                let _ = owner.update(cx, |this, cx| {
-                    if this.request_signature(cx) == signature {
-                        this.send(cx);
-                    } else {
-                        this.error = t(cx, "tools.http.changed");
-                        cx.notify();
-                    }
-                });
-            },
-        );
-    }
-    fn request_signature(&self, cx: &App) -> String {
-        serde_json::to_string(&(
-            &self.method,
-            self.environments.get(self.environment),
-            self.url.read(cx).value().to_string(),
-            values(&self.headers, cx),
-            &self.mode,
-            self.body.read(cx).value().to_string(),
-            values(&self.form, cx),
-            &self.file,
-            self.form
-                .iter()
-                .filter_map(|p| p.file.as_ref())
-                .collect::<Vec<_>>(),
-            values(&self.cookies, cx),
-            self.file_field.read(cx).value().to_string(),
-        ))
-        .unwrap_or_default()
+        self.send(cx);
     }
     fn send(&mut self, cx: &mut Context<Self>) {
         if self.busy {
@@ -1322,7 +1282,7 @@ impl Render for HttpTool {
                     .label(t(cx, "tools.http.send"))
                     .loading(self.busy)
                     .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, window, cx| this.confirm_send(window, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.send_checked(cx))),
             );
         if self.busy {
             header = header.child(
