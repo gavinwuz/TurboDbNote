@@ -4,6 +4,8 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+## [0.1.26] - 2026-12-25
+
 - Open each utility in its own navigation tab, preserving independent tool state and reusing an existing tab on repeated clicks.
 - Save and restore complete URL-signing examples, including source type, raw input, extracted parameter rows, signing rule and key. Reset all signing fields when creating a new profile and auto-detect URL, JSON, CSV and form input.
 - Add batch Unix timestamp conversion with seconds/milliseconds detection, UTC/local output and copyable line-aligned results.
