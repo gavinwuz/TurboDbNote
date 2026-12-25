@@ -7,7 +7,18 @@ pub(super) struct Profile {
     rule: String,
     key: String,
     #[serde(default)]
+    input: String,
+    #[serde(default)]
+    parameters: Vec<StoredParameter>,
+    #[serde(default)]
     saved_at: Option<i64>,
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct StoredParameter {
+    name: String,
+    kind: String,
+    value: String,
+    enabled: bool,
 }
 pub(super) struct State {
     pub alias: Entity<InputState>,
@@ -105,10 +116,28 @@ impl Tools {
         self.sign_profiles
             .alias
             .update(cx, |s, cx| s.set_value(p.alias.clone(), window, cx));
+        self.sign_url
+            .update(cx, |s, cx| s.set_value(p.input.clone(), window, cx));
+        self.sign_extracted = None;
+        self.sign_parameters_dirty = false;
         self.sign_rule
             .update(cx, |s, cx| s.set_value(p.rule.clone(), window, cx));
         self.sign_key
             .update(cx, |s, cx| s.set_value(p.key.clone(), window, cx));
+        self.sign_params.clear();
+        for stored in &p.parameters {
+            let mut row = self.sign_row(
+                turbodbn_services::utilities::sign_parameters::Parameter {
+                    name: stored.name.clone(),
+                    kind: stored.kind.clone(),
+                    value: stored.value.clone(),
+                },
+                window,
+                cx,
+            );
+            row.enabled = stored.enabled;
+            self.sign_params.push(row);
+        }
         self.sign_output
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.sign_status = None;
@@ -207,6 +236,17 @@ impl Tools {
             alias: alias.clone(),
             rule: self.sign_rule.read(cx).value().to_string(),
             key: self.sign_key.read(cx).value().to_string(),
+            input: self.sign_url.read(cx).value().to_string(),
+            parameters: self
+                .sign_params
+                .iter()
+                .map(|row| StoredParameter {
+                    name: row.name.read(cx).value().to_string(),
+                    kind: row.kind.clone(),
+                    value: row.value.read(cx).value().to_string(),
+                    enabled: row.enabled,
+                })
+                .collect(),
             saved_at: Some(chrono::Utc::now().timestamp()),
         };
         if let Some(i) = profiles.iter().position(|p| p.alias == alias) {
@@ -488,6 +528,11 @@ impl Tools {
                                 });
                                 this.sign_key
                                     .update(cx, |s, cx| s.set_value("", window, cx));
+                                this.sign_url
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                this.sign_params.clear();
+                                this.sign_extracted = None;
+                                this.sign_parameters_dirty = false;
                                 cx.notify();
                             })),
                     )

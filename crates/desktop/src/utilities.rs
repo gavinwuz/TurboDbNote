@@ -128,6 +128,8 @@ pub fn card(cx: &App) -> Div {
         )
 }
 pub struct Tools {
+    tab_key: String,
+    operation_output: Entity<crate::chat::AiLog>,
     focus: FocusHandle,
     http: Entity<crate::http_tool::HttpTool>,
     time: Entity<crate::time_tool::TimeTool>,
@@ -285,6 +287,10 @@ impl Tools {
             subs.push(
                 cx.subscribe_in(field, window, |this, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::Change) {
+                        let text = this.sign_url.read(cx).value().trim().to_string();
+                        if let Some(source) = detect_sign_source(&text) {
+                            this.sign_source = source;
+                        }
                         this.sign_status = None;
                         this.sign_comparison = None;
                         this.sign_output
@@ -296,6 +302,8 @@ impl Tools {
         }
         Self {
             focus: cx.focus_handle(),
+            tab_key: "utilities".into(),
+            operation_output: operation_output.clone(),
             http: cx.new(|cx| crate::http_tool::HttpTool::new(operation_output, window, cx)),
             window: window.window_handle(),
             text: cx.new(|cx| text_tool::TextTool::new(window, cx)),
@@ -353,6 +361,20 @@ impl Tools {
             _subs: subs,
             scroll: ScrollHandle::new(),
         }
+    }
+    pub(crate) fn independent(
+        &self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Self> {
+        let output = self.operation_output.clone();
+        cx.new(|cx| {
+            let mut tool = Self::new(output, window, cx);
+            tool.tab_key = format!("utility-{index}");
+            tool.select(index, cx);
+            tool
+        })
     }
     pub fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         let kind = index.min(SIGN_TOOL);
@@ -818,14 +840,19 @@ impl Focusable for Tools {
 }
 impl Panel for Tools {
     fn tab_key(&self, _: &App) -> Option<SharedString> {
-        Some("utilities".into())
+        Some(self.tab_key.clone().into())
     }
 
     fn panel_name(&self) -> &'static str {
         "utilities"
     }
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::tabs::title("utilities", IconName::Settings2, t(cx, "tools.title"), cx)
+        crate::tabs::title(
+            self.tab_key.clone(),
+            IconName::Settings2,
+            t(cx, KEYS[self.kind]),
+            cx,
+        )
     }
     fn zoomable(&self, _: &App) -> Option<gpui_component::dock::PanelControl> {
         None
@@ -2183,4 +2210,28 @@ pub fn status(cx: &App) -> SharedString {
             }
         })
         .unwrap_or_else(|| t(cx, "tools.title"))
+}
+
+fn detect_sign_source(text: &str) -> Option<&'static str> {
+    if text.is_empty() {
+        return None;
+    }
+    if text.starts_with('{') || text.starts_with('[') {
+        return serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .map(|_| "JSON");
+    }
+    if text.contains("://") || text.contains('?') {
+        return Some("URL");
+    }
+    if text
+        .lines()
+        .any(|line| line.contains(',') && line.split(',').count() >= 2)
+    {
+        return Some("CSV");
+    }
+    if text.contains('=') && text.contains('&') {
+        return Some("x-www-form-urlencoded");
+    }
+    None
 }

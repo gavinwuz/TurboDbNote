@@ -49,31 +49,37 @@ impl Workspace {
         let _ = cx;
     }
     pub(super) fn panel_for(&self, name: &str, cx: &App) -> Option<Arc<dyn PanelView>> {
-        self.note_views
+        self.tool_panels
             .get(name)
             .map(|p| Arc::new(p.clone()) as Arc<dyn PanelView>)
             .or_else(|| {
-                self.permission_panels
+                self.note_views
                     .get(name)
                     .map(|p| Arc::new(p.clone()) as Arc<dyn PanelView>)
                     .or_else(|| {
-                        self.note_panels
+                        self.permission_panels
                             .get(name)
                             .map(|p| Arc::new(p.clone()) as Arc<dyn PanelView>)
-                    })
-                    .or_else(|| {
-                        self.table_panels
-                            .get(name)
-                            .map(|p| Arc::new(p.clone()) as Arc<dyn PanelView>)
-                    })
-                    .or_else(|| {
-                        self.panels
-                            .iter()
-                            .find(|p| p.panel_name(cx) == name)
-                            .cloned()
+                            .or_else(|| {
+                                self.note_panels
+                                    .get(name)
+                                    .map(|p| Arc::new(p.clone()) as Arc<dyn PanelView>)
+                            })
+                            .or_else(|| {
+                                self.table_panels
+                                    .get(name)
+                                    .map(|p| Arc::new(p.clone()) as Arc<dyn PanelView>)
+                            })
+                            .or_else(|| {
+                                self.panels
+                                    .iter()
+                                    .find(|p| p.panel_name(cx) == name)
+                                    .cloned()
+                            })
                     })
             })
     }
+
     pub(super) fn rebuild_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reconcile_center();
         cx.global_mut::<crate::tabs::TabRouter>().1 = self.center_groups.len();
@@ -146,24 +152,28 @@ impl Workspace {
         match event {
             LayoutAction::Tool(index) => {
                 self.show_navigation(NavigationSection::Tools, false, window, cx);
-                let panel = self
-                    .panels
-                    .iter()
-                    .find(|p| p.panel_name(cx) == "utilities")
-                    .cloned();
-                if let Some(panel) = panel {
-                    self.put_center_panel("utilities", panel, window, cx);
-                    if !self.center_order.iter().any(|n| n == "utilities") {
-                        self.center_order.push("utilities".into());
-                    }
-                    self.record_center_open("utilities", cx);
+                let key = format!("utility-{index}");
+                let tools = cx.global::<crate::utilities::ToolHandle>().0.clone();
+                tools.update(cx, |tools, cx| tools.select(index, cx));
+                let tool = if let Some(tool) = self.tool_panels.get(&key) {
+                    tool.clone()
+                } else {
+                    let tool = tools.update(cx, |tools, cx| tools.independent(index, window, cx));
+                    cx.observe(&tool, |_, _, cx| cx.notify()).detach();
+                    self.tool_panels.insert(key.clone(), tool.clone());
+                    tool
+                };
+                let panel: Arc<dyn PanelView> = Arc::new(tool.clone());
+                self.activate_center(&key, cx);
+                self.put_center_panel(&key, panel, window, cx);
+                if !self.center_order.contains(&key) {
+                    self.center_order.push(key.clone());
                 }
-                if let Some(tools) = cx
-                    .try_global::<crate::utilities::ToolHandle>()
-                    .map(|g| g.0.clone())
-                {
-                    tools.update(cx, |tools, cx| tools.select(index, cx));
-                }
+                self.record_center_open(&key, cx);
+                self.center_tabs.update(cx, |tabs, cx| {
+                    tabs.select_panel(tool.entity_id(), window, cx)
+                });
+                cx.notify();
                 return;
             }
 

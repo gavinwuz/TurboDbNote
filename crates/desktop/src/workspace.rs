@@ -102,6 +102,7 @@ pub struct Workspace {
     _database_observe: Subscription,
     navigation_section: NavigationSection,
     tools_directory: Entity<crate::utilities::ToolDirectory>,
+    tool_panels: std::collections::HashMap<String, Entity<crate::utilities::Tools>>,
     focus_snapshot: Option<([bool; 3], Option<FocusHandle>)>,
     _dock_subscription: Subscription,
 }
@@ -838,6 +839,7 @@ impl Workspace {
             navigation,
             navigation_section: NavigationSection::Notes,
             tools_directory,
+            tool_panels: Default::default(),
             focus_snapshot: None,
             _dock_subscription: subscription,
         }
@@ -1666,6 +1668,7 @@ impl Workspace {
                 .retain(|(key, owner)| key != name && owner != name);
             self.permission_panels.remove(name);
             self.table_panels.remove(name);
+            self.tool_panels.remove(name);
             self.table_drafts.remove(name);
             if self.note_panels.remove(name).is_some() {
                 self.notes.update(cx, |notes, cx| notes.close(name, cx));
@@ -1751,7 +1754,7 @@ impl Workspace {
     }
 
     fn sync_tab_navigation(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let section = if name == "utilities" {
+        let section = if name == "utilities" || name.starts_with("utility-") {
             NavigationSection::Tools
         } else if name == "notebook"
             || self.note_panels.contains_key(name)

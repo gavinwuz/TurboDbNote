@@ -199,6 +199,11 @@ pub fn title(
         .gap_1()
         .child(if name == "utilities" {
             Icon::default().path("icons/tools-crossed.svg")
+        } else if let Some(index) = name
+            .strip_prefix("utility-")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            crate::assets::tool_icon(index)
         } else {
             Icon::new(icon)
         })

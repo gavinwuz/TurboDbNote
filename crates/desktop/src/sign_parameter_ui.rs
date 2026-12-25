@@ -1,10 +1,10 @@
 use super::*;
 use turbodbn_services::utilities::sign_parameters as parser;
-pub(super) struct Row {
-    enabled: bool,
-    name: Entity<InputState>,
-    value: Entity<InputState>,
-    kind: String,
+pub(crate) struct Row {
+    pub(crate) enabled: bool,
+    pub(crate) name: Entity<InputState>,
+    pub(crate) value: Entity<InputState>,
+    pub(crate) kind: String,
     _subs: Vec<Subscription>,
 }
 fn finish_parameter_dialog(
@@ -25,7 +25,12 @@ fn finish_parameter_dialog(
     });
 }
 impl Tools {
-    fn sign_row(&self, p: parser::Parameter, window: &mut Window, cx: &mut Context<Self>) -> Row {
+    pub(crate) fn sign_row(
+        &self,
+        p: parser::Parameter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Row {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(p.name));
         let value = cx.new(|cx| InputState::new(window, cx).default_value(p.value));
         let subs = [&name, &value]

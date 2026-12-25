@@ -4,6 +4,10 @@ Release notes are generated from the version sections below.
 
 ## [Unreleased]
 
+- Open each utility in its own navigation tab, preserving independent tool state and reusing an existing tab on repeated clicks.
+- Save and restore complete URL-signing examples, including source type, raw input, extracted parameter rows, signing rule and key. Reset all signing fields when creating a new profile and auto-detect URL, JSON, CSV and form input.
+- Add batch Unix timestamp conversion with seconds/milliseconds detection, UTC/local output and copyable line-aligned results.
+
 ## [0.1.25] - 2026-12-24
 
 - Send HTTP requests directly from Send without a second write-request confirmation; retain validation, in-flight guards and error feedback.
